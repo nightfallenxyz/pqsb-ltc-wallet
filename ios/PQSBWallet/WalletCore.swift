@@ -148,6 +148,7 @@ enum PQSBC {
                          sequence: UInt32) -> Data? {
         var job = Data(count: 16384)
         var jobLen = 0
+        let jobCap = job.count // read before withUnsafeMutableBytes: Swift forbids touching `job` inside it
         let rc = secret.withUnsafeBytes { secretPtr in
             fundingTxid.withUnsafeBytes { txidPtr in
                 destScript.withUnsafeBytes { destPtr in
@@ -160,7 +161,7 @@ enum PQSBC {
                                     destPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), destScript.count, destAmount,
                                     changePtr.baseAddress!.assumingMemoryBound(to: UInt8.self), changeScript.count, changeAmount,
                                     sequence, jobStart, jobCount,
-                                    jobPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), job.count, &jobLen)
+                                    jobPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), jobCap, &jobLen)
                             }
                         } else {
                             return pqsb_wallet_build_job(
@@ -169,7 +170,7 @@ enum PQSBC {
                                 destPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), destScript.count, destAmount,
                                 nil, 0, 0,
                                 sequence, jobStart, jobCount,
-                                jobPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), job.count, &jobLen)
+                                jobPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), jobCap, &jobLen)
                         }
                     }
                 }
@@ -201,6 +202,7 @@ enum PQSBC {
                           sequence: UInt32, locktime: UInt32) -> Data? {
         var raw = Data(count: 8192)
         var rawLen = 0
+        let rawCap = raw.count // read before withUnsafeMutableBytes: Swift forbids touching `raw` inside it
         let rc = secret.withUnsafeBytes { secretPtr in
             fundingTxid.withUnsafeBytes { txidPtr in
                 destScript.withUnsafeBytes { destPtr in
@@ -213,7 +215,7 @@ enum PQSBC {
                                     destPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), destScript.count, destAmount,
                                     changePtr.baseAddress!.assumingMemoryBound(to: UInt8.self), changeScript.count, changeAmount,
                                     sequence, locktime,
-                                    rawPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), raw.count, &rawLen)
+                                    rawPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), rawCap, &rawLen)
                             }
                         } else {
                             return pqsb_wallet_sign_spend(
@@ -222,7 +224,7 @@ enum PQSBC {
                                 destPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), destScript.count, destAmount,
                                 nil, 0, 0,
                                 sequence, locktime,
-                                rawPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), raw.count, &rawLen)
+                                rawPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), rawCap, &rawLen)
                         }
                     }
                 }
