@@ -273,54 +273,70 @@ struct SendView: View {
         }
     }
 
+    @ViewBuilder
     private var sendForm: some View {
-        Group {
-            Text("Send with a level-80 PQSB spend")
-                .font(.headline)
-            if model.fundedVaults.isEmpty {
-                Text("No funded vault yet. Receive Litecoin into a vault first, then come back here.")
-                    .foregroundColor(.secondary)
-            } else {
-                Picker("From vault", selection: $selectedVaultID) {
-                    ForEach(model.fundedVaults) { vault in
-                        Text("\(vault.address.prefix(12))… — \(LTC.format(vault.fundingAmount ?? 0))")
-                            .tag(vault.id as UUID?)
-                    }
-                }
-                .pickerStyle(.menu)
-                .onAppear {
-                    if selectedVaultID == nil { selectedVaultID = model.fundedVaults.first?.id }
-                }
-                TextField("Destination Litecoin address", text: $destination)
-                    .textFieldStyle(.roundedBorder)
-                    .autocapitalization(.none)
-                    .disableAutocorrection(true)
-                TextField("Amount (LTC)", text: $amountText)
-                    .textFieldStyle(.roundedBorder)
-                    .keyboardType(.decimalPad)
-                if let vault = selectedVault {
-                    Text("Available: \(LTC.format(vault.fundingAmount ?? 0))  •  Fee: \(LTC.format(PQSBC.fee))")
-                        .font(.callout)
-                        .foregroundColor(.secondary)
-                    Text("Sending the full balance (minus the fee) spends the vault exactly, with no change. Sending less creates a fresh vault for the change.")
-                        .font(.callout)
-                        .foregroundColor(.secondary)
-                }
-                if ProcessInfo.processInfo.isLowPowerMode {
-                    Text("Low Power Mode is on. Solving is CPU-heavy and will be slower and may be paused by the system. Turn it off and plug the phone in before sending.")
-                        .foregroundColor(.orange)
-                        .font(.callout)
-                }
-                Text("Solving takes minutes and the phone will get warm. Keep it plugged in. You can cancel before anything is broadcast — cancelling loses nothing; the vault stays funded.")
+        Text("Send with a level-80 PQSB spend")
+            .font(.headline)
+        if model.fundedVaults.isEmpty {
+            Text("No funded vault yet. Receive Litecoin into a vault first, then come back here.")
+                .foregroundColor(.secondary)
+        } else {
+            vaultMenu
+            TextField("Destination Litecoin address", text: $destination)
+                .textFieldStyle(.roundedBorder)
+                .autocapitalization(.none)
+                .disableAutocorrection(true)
+            TextField("Amount (LTC)", text: $amountText)
+                .textFieldStyle(.roundedBorder)
+                .keyboardType(.decimalPad)
+            if let vault = selectedVault {
+                Text("Available: \(LTC.format(vault.fundingAmount ?? 0))  •  Fee: \(LTC.format(PQSBC.fee))")
                     .font(.callout)
                     .foregroundColor(.secondary)
-                Button("Solve & send") { startSend() }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(destination.isEmpty || amountText.isEmpty)
-                if let error = model.lastError {
-                    Text(error).foregroundColor(.red).font(.callout)
+                Text("Sending the full balance (minus the fee) spends the vault exactly, with no change. Sending less creates a fresh vault for the change.")
+                    .font(.callout)
+                    .foregroundColor(.secondary)
+            }
+            if ProcessInfo.processInfo.isLowPowerMode {
+                Text("Low Power Mode is on. Solving is CPU-heavy and will be slower and may be paused by the system. Turn it off and plug the phone in before sending.")
+                    .foregroundColor(.orange)
+                    .font(.callout)
+            }
+            Text("Solving takes minutes and the phone will get warm. Keep it plugged in. You can cancel before anything is broadcast — cancelling loses nothing; the vault stays funded.")
+                .font(.callout)
+                .foregroundColor(.secondary)
+            Button("Solve & send") { startSend() }
+                .buttonStyle(.borderedProminent)
+                .disabled(destination.isEmpty || amountText.isEmpty)
+            if let error = model.lastError {
+                Text(error).foregroundColor(.red).font(.callout)
+            }
+        }
+    }
+
+    /// Vault picker as a Menu, not a Picker: a Picker with an optional
+    /// selection confused the compiler inside this view builder (it fell
+    /// back to the Table Group overload and failed to infer its generic).
+    private var vaultMenu: some View {
+        Menu {
+            ForEach(model.fundedVaults) { vault in
+                Button("\(vault.address.prefix(12))… — \(LTC.format(vault.fundingAmount ?? 0))") {
+                    selectedVaultID = vault.id
                 }
             }
+        } label: {
+            HStack {
+                Text(selectedVault.map { "From: \($0.address.prefix(12))…" } ?? "Choose a vault")
+                Spacer()
+                Image(systemName: "chevron.up.chevron.down")
+                    .foregroundColor(.secondary)
+            }
+            .padding(8)
+            .background(Color(.secondarySystemBackground))
+            .cornerRadius(8)
+        }
+        .onAppear {
+            if selectedVaultID == nil { selectedVaultID = model.fundedVaults.first?.id }
         }
     }
 
