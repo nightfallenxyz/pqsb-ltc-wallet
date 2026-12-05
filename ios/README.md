@@ -232,10 +232,18 @@ Verified on the Linux host (see `../TEST_RESULTS.md` for the full log):
   parses and its steps were checked against the project layout.
 
 NOT verified here (cannot be, in this sandbox):
-- No Swift compilation — no swiftc/clang on the host. The Swift files
-  were written carefully, but the first real compile is the GitHub
-  Actions build (or Xcode on a Mac). If that build fails, the log will
-  say exactly where.
+- The Swift code was not compiled on the Linux host (no swiftc/clang
+  there), but it **has now been compiled by the GitHub Actions build**:
+  run 47567857020 (push 813c69e, 2026-12-05) completed successfully and
+  produced the unsigned IPA
+  (`ios/PQSBWallet-unsigned.ipa`, 274 KB, arm64, bundle id
+  `com.pqsb.litecoin.wallet`). The first three builds failed and were
+  fixed on the way there: (1) PBKDF2 salt was on `Vault` instead of
+  `WalletStore`; (2) Swift exclusivity — `job.count`/`raw.count` read
+  inside `withUnsafeMutableBytes`; (3) a `Picker` with an optional
+  selection did not type-check (replaced with a `Menu`); (4)
+  `ProcessInfo.isLowPowerMode` does not exist (it is
+  `isLowPowerModeEnabled`).
 - No iOS build or run — no Xcode, no macOS, no iPhone, no Apple
   Developer account here. No on-device solve-time measurement: the
   5–13 / 20–40 minute iPhone estimate is an estimate from desktop CPU

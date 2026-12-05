@@ -161,3 +161,21 @@ Desktop CPU took 358–806 s for a level-80 spend. An iPhone (6 cores,
 NEON + ARM SHA) is estimated at 8–20M tries/s, so ~6.4B tries is roughly
 5–13 min best case, 20–40 min if throttled/backgrounded. No on-device
 measurement exists yet; the UI shows progress and never promises ~7 min.
+
+### GitHub Actions build of the all-local iOS app (2026-12-05)
+- Run 47567857020 (push 813c69e, "Build unsigned IPA"): **success**,
+  1m29s. Artifact `PQSBWallet-unsigned-ipa` downloaded to
+  `ios/PQSBWallet-unsigned.ipa` (274 KB; Mach-O 64-bit arm64,
+  bundle id `com.pqsb.litecoin.wallet`). This is the first successful
+  compile of the Swift code anywhere.
+- Three earlier runs failed at the archive step and were fixed:
+  run 47567266239 — PBKDF2 salt was on `Vault`, not `WalletStore`
+  (7 errors); run 47567369346 — Swift exclusivity, `job.count` /
+  `raw.count` read inside `withUnsafeMutableBytes` (2 errors);
+  run 47567486112 — `Group` in SendView fell back to the Table
+  overload, "generic parameter 'R' could not be inferred" (the
+  optional-selection Picker; replaced with a Menu); run 47567717832 —
+  `ProcessInfo.isLowPowerMode` does not exist (it is
+  `isLowPowerModeEnabled`).
+- Still not tested: the app has never run on a real iPhone; no
+  on-device solve, no sideload install test.
