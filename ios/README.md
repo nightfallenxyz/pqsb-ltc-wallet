@@ -48,6 +48,42 @@ No private wallet server, no account, no custodial backend. The phone talks
 to the public internet only for explorer reads and broadcast — the same two
 public APIs the proven mainnet/testnet runs used.
 
+## Send bug fixed (2026-12-05): one vault = one UTXO
+
+A send on Ash's real iPhone was signed but rejected by both broadcast
+routes with `bad-txns-in-belowout, value in (0.0501) < value out
+(0.0608)`. Root cause, `WalletCore.swift`
+`BackgroundVaultManager.refreshVaults`: it set `fundingAmount` to the
+**sum of all UTXOs at the address** (`confirmed + unconfirmed`) while
+`fundingTxid`/`fundingVout` pointed at only the **first** UTXO. An
+address holding two UTXOs (5,010,000 + 1,072,000 litoshis) was recorded
+as one vault holding 6,082,000; the spend was built with 6,080,000 of
+outputs against the single 5,010,000 input. The guard in Send
+(`amount + fee <= fundingAmount`) passed against the inflated total,
+so the invalid transaction was built, solved, and signed before the
+chain rejected it. Nothing was broadcast; the vault stayed funded.
+
+Fix:
+- A vault's `fundingAmount` is now the value of the single UTXO it
+  will spend. If an address holds several UTXOs, each extra one
+  becomes a sibling vault record (same address and encrypted secret,
+  new id, its own funding UTXO), so every UTXO stays spendable on its
+  own and no record ever claims more than its one UTXO.
+- Send auto-selects the smallest vault that covers amount + fee; if no
+  single vault can cover it, it refuses with a clear message instead of
+  building an invalid transaction. Multi-vault sends are not
+  supported — a PQSB spend has one input.
+- Send re-validates the funding UTXO against the explorer right before
+  solving, and asserts `amount + change + fee == fundingAmount`
+  before building the job.
+- A change vault created for a send that fails or is cancelled is
+  discarded instead of left behind as a phantom unfunded vault.
+- The Balance tab and Send screen now say the total is across vaults
+  and that one send can only spend a single vault, and Send shows the
+  max sendable amount for the vault being used.
+`ios/tests/test_send_validation.py` reproduces the exact failure
+(input 5,010,000, outputs 6,080,000) and the new validation rules.
+
 ## Auto vault management + one balance (2026-12-05)
 
 Vaults manage themselves in the background; the user sees one balance.

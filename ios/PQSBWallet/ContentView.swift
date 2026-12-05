@@ -178,6 +178,9 @@ struct BalanceView: View {
                     Text("Funds sit in one-use PQSB vaults, not normal addresses. Each vault holds one UTXO and is spent once, then retired.")
                         .font(.callout)
                         .foregroundColor(.secondary)
+                    Text("The total above is across all vaults — a single send can only spend one vault at a time.")
+                        .font(.callout)
+                        .foregroundColor(.secondary)
                 }
                 if !model.retiredVaultsWithIncoming.isEmpty {
                     Section {
@@ -365,10 +368,10 @@ struct SendView: View {
                 .textFieldStyle(.roundedBorder)
                 .keyboardType(.decimalPad)
             if let vault = selectedVault {
-                Text("Available: \(LTC.format(vault.fundingAmount ?? 0))  •  Fee: \(LTC.format(PQSBC.fee))")
+                Text("From this vault: \(LTC.format(vault.fundingAmount ?? 0))  •  Max send: \(LTC.format(max(0, (vault.fundingAmount ?? 0) - PQSBC.fee)))  •  Fee: \(LTC.format(PQSBC.fee))")
                     .font(.callout)
                     .foregroundColor(.secondary)
-                Text("Sending the full balance (minus the fee) spends the vault exactly, with no change. Sending less creates a fresh vault for the change.")
+                Text("Sending the full balance (minus the fee) spends the vault exactly, with no change. Sending less creates a fresh vault for the change. Total across all vaults is \(LTC.format(model.totalBalance)), but one send can only spend a single vault — if this vault is too small, the app picks one that covers the amount, or tells you none can.")
                     .font(.callout)
                     .foregroundColor(.secondary)
             }
@@ -380,7 +383,7 @@ struct SendView: View {
             Text("Solving takes minutes and the phone will get warm. Keep it plugged in. You can cancel before anything is broadcast — cancelling loses nothing; the vault stays funded.")
                 .font(.callout)
                 .foregroundColor(.secondary)
-            Button("Solve & send") { startSend() }
+            Button("Solve & send") { Task { await startSend() } }
                 .buttonStyle(.borderedProminent)
                 .disabled(destination.isEmpty || amountText.isEmpty)
             if let error = model.lastError {
@@ -478,26 +481,60 @@ struct SendView: View {
         }
     }
 
-    private func startSend() {
-        guard let vault = selectedVault,
-              let fundingTxidHex = vault.fundingTxid,
-              let fundingTxid = Data(hex: fundingTxidHex),
-              let fundingVout = vault.fundingVout,
-              let fundingAmount = vault.fundingAmount,
-              let amount = LTC.parse(amountText),
+    private func startSend() async {
+        guard let amount = LTC.parse(amountText),
               amount > 0,
               let destScript = PQSBC.script(for: destination, network: model.network) else {
             model.lastError = "Check the destination address and amount."
             return
         }
         let fee = PQSBC.fee
+        // A PQSB spend has ONE input, so it can only spend ONE vault.
+        // If the picked vault is too small, auto-select the smallest
+        // vault that covers amount + fee. If no single vault can cover
+        // it, refuse outright — never build a spend whose outputs
+        // exceed its input (Dec 5: outputs 0.0608 LTC against a
+        // 0.0501 LTC input, rejected by both broadcast routes with
+        // bad-txns-in-belowout). Multi-vault sends are not supported.
+        var vault = selectedVault
+        if let v = vault, let fa = v.fundingAmount, amount + fee > fa {
+            if let covering = model.vaultCovering(amount: amount) {
+                selectedVaultID = covering.id
+                vault = covering
+            } else {
+                model.lastError = "No single vault holds enough — the largest single vault holds \(LTC.format(model.largestSingleVaultBalance)). The total across all vaults is \(LTC.format(model.totalBalance)), but a PQSB spend can only spend one vault at a time, so this amount cannot be sent in one go."
+                return
+            }
+        }
+        guard let vault,
+              let fundingTxidHex = vault.fundingTxid,
+              let fundingTxid = Data(hex: fundingTxidHex),
+              let fundingVout = vault.fundingVout,
+              let fundingAmount = vault.fundingAmount else {
+            model.lastError = "Check the destination address and amount."
+            return
+        }
         guard amount + fee <= fundingAmount else {
             model.lastError = "Amount plus the \(LTC.format(fee)) fee is more than the vault holds."
+            return
+        }
+        // Live check against the explorer, right before solving: the
+        // funding UTXO must still exist and be exactly the cached
+        // value. A stale or summed balance must never reach the solver.
+        guard await model.validateFundingUTXO(vault) else {
+            await model.refreshBalances()
+            model.lastError = "The vault's funding changed — balances were refreshed, check the amount and try again."
             return
         }
         let changeAmount = fundingAmount - amount - fee
         guard changeAmount == 0 || changeAmount >= 1_000 else {
             model.lastError = "The change would be dust. Send the full balance minus the fee, or a smaller amount."
+            return
+        }
+        // Invariant: outputs + fee must equal the single input exactly.
+        // If this ever fails, the spend is not built.
+        guard amount + changeAmount + fee == fundingAmount else {
+            model.lastError = "Internal error: the amounts do not add up to the vault's funding. Nothing was built."
             return
         }
         guard let secret = model.decryptSecret(for: vault) else {
@@ -525,6 +562,7 @@ struct SendView: View {
                                        destScript: destScript, destAmount: amount,
                                        changeScript: changeScript, changeAmount: changeAmount,
                                        sequence: sequence) else {
+            if let changeVault { model.discardUnfundedVault(changeVault.id) }
             model.lastError = "Could not build the solver job."
             return
         }
@@ -545,10 +583,15 @@ struct SendView: View {
                     await broadcast(rawHex: rawHex, vault: vault, amount: amount, changeVault: changeVault, changeAmount: changeAmount)
                     return
                 case .failed(let message):
+                    // The change vault was created before the solve; the
+                    // send never broadcast, so discard it rather than
+                    // leaving a phantom unfunded vault behind.
+                    if let changeVault { model.discardUnfundedVault(changeVault.id) }
                     resultMessage = message
                     phase = .failed
                     return
                 case .cancelled:
+                    if let changeVault { model.discardUnfundedVault(changeVault.id) }
                     phase = .form
                     return
                 default:
@@ -588,6 +631,10 @@ struct SendView: View {
             phase = .done
             Task { await model.refreshBalances() }
         } catch {
+            // Nothing broadcast: the vault is still funded, and the
+            // change vault created for this send never received funds,
+            // so discard it instead of leaving a phantom vault behind.
+            if let changeVault { model.discardUnfundedVault(changeVault.id) }
             resultMessage = "The spend was signed but the broadcast failed: \(error.localizedDescription). The raw transaction was not sent; try again. (If the explorer shows the transaction, it did go out.)"
             phase = .failed
         }

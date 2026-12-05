@@ -49,14 +49,23 @@ def refresh_vault(vault, utxos, outspend=None):
     if v.get("isSpent"):
         v["retiredIncomingAmount"] = (confirmed + unconfirmed) or None
     elif utxos:
-        first = utxos[0]
-        v["fundingTxid"] = first["txid"]
-        v["fundingVout"] = first["vout"]
-        v["fundingAmount"] = confirmed + unconfirmed
-        v["confirmedAmount"] = confirmed
-        v["unconfirmedAmount"] = unconfirmed
-        v["fundingConfirmed"] = confirmed > 0
+        # One vault = ONE UTXO (Dec 5 fix): the tracked UTXO if still
+        # there, otherwise the largest. Extra UTXOs become sibling
+        # records in Swift; the mirror records them in "extraUtxos".
+        tracked = next((u for u in utxos
+                        if u["txid"] == v.get("fundingTxid")
+                        and u["vout"] == v.get("fundingVout")), None)
+        chosen = tracked or max(utxos, key=lambda u: u["value"])
+        v["fundingTxid"] = chosen["txid"]
+        v["fundingVout"] = chosen["vout"]
+        v["fundingAmount"] = chosen["value"]
+        v["confirmedAmount"] = chosen["value"] if chosen["confirmed"] else 0
+        v["unconfirmedAmount"] = 0 if chosen["confirmed"] else chosen["value"]
+        v["fundingConfirmed"] = bool(chosen["confirmed"])
         v["retiredIncomingAmount"] = None
+        v["extraUtxos"] = [u for u in utxos
+                           if not (u["txid"] == chosen["txid"]
+                                   and u["vout"] == chosen["vout"])]
     elif v.get("fundingTxid") is not None and outspend is not None:
         if outspend["spent"]:
             v["isSpent"] = True
@@ -142,6 +151,15 @@ check("unfunded receive vault is offered",
       fresh_receive([{"id": "c", "isSpent": False, "fundingAmount": None}], "c") is True)
 check("spent receive vault is not offered",
       fresh_receive([{"id": "d", "isSpent": True, "fundingAmount": 0}], "d") is False)
+
+# 4b. Dec 5 send bug: two UTXOs at one address must NOT be summed.
+two = refresh_vault({"id": "m", "isSpent": False},
+                    [{"txid": "u1", "vout": 0, "value": 5010000, "confirmed": True},
+                     {"txid": "u2", "vout": 0, "value": 1072000, "confirmed": True}])
+check("two UTXOs at one address are not summed into one vault",
+      two["fundingAmount"] == 5010000, f"got {two['fundingAmount']}")
+check("extra UTXO is tracked separately, not folded into the funding",
+      len(two["extraUtxos"]) == 1 and two["extraUtxos"][0]["value"] == 1072000)
 
 # 5. Explorer down: vault keeps its cached state (no crash, no wipe).
 v = {"id": "e", "isSpent": False, "fundingTxid": "t9", "fundingVout": 0,

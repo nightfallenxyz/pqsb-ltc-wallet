@@ -275,10 +275,25 @@ enum BackgroundVaultManager {
 
     /// The vault-state rules, shared by the background task and the
     /// foreground model. Pure over the vault list + explorer reads:
-    /// - Unspent vault with UTXO(s): funding = sum of all UTXOs at the
-    ///   address, split into confirmed / unconfirmed by the explorer's
+    /// - ONE vault = ONE UTXO. A vault's fundingAmount is the value of
+    ///   the single UTXO it will spend (fundingTxid/fundingVout), never
+    ///   the sum of every UTXO at the address. Summing was the bug
+    ///   behind the Dec 5 failed send: an address holding two UTXOs
+    ///   (5,010,000 + 1,072,000 litoshis) was recorded as one vault
+    ///   holding 6,082,000, the spend was built for 6,080,000 of
+    ///   outputs against the single 5,010,000 input, and both
+    ///   broadcast routes rejected it with bad-txns-in-belowout.
+    ///   If an address holds several UTXOs, each extra one becomes a
+    ///   sibling vault record (same address and encrypted secret, new
+    ///   id, its own funding UTXO), so every UTXO stays spendable on
+    ///   its own and no record ever claims more than its one UTXO.
+    /// - Unspent vault with UTXO(s): keep the UTXO this record already
+    ///   tracks if it is still there, otherwise take the largest;
+    ///   confirmed / unconfirmed split comes from that one UTXO's
     ///   `status.confirmed` (a mempool spend's change is pending, not
-    ///   confirmed, until a block includes it).
+    ///   confirmed, until a block includes it). If the tracked UTXO
+    ///   is gone but other UTXOs remain, it was spent: retire this
+    ///   record and make siblings for the UTXOs that are there.
     /// - Unspent vault with no UTXO and a known funding UTXO: ask the
     ///   explorer whether that UTXO was spent (`/tx/{txid}/outspend/
     ///   {vout}`). If spent, retire the vault (never reuse) and record
@@ -289,51 +304,132 @@ enum BackgroundVaultManager {
     ///   the UI — never count them in the balance, never hide them.
     /// - On any explorer error, leave that vault exactly as cached.
     static func refreshVaults(_ vaults: [Vault]) async -> [Vault] {
-        var out = vaults
-        for index in out.indices {
-            var vault = out[index]
+        // (address|txid|vout) already claimed by an unspent record, so
+        // sibling creation never duplicates a UTXO across refreshes.
+        var claimed: Set<String> = []
+        for v in vaults where !v.isSpent {
+            if let txid = v.fundingTxid, let vout = v.fundingVout {
+                claimed.insert("\(v.address)|\(txid)|\(vout)")
+            }
+        }
+
+        func key(_ address: String, _ utxo: ExplorerAPI.UTXO) -> String {
+            "\(address)|\(utxo.txid)|\(utxo.vout)"
+        }
+
+        func sibling(of vault: Vault, utxo: ExplorerAPI.UTXO) -> Vault {
+            var s = vault
+            s.id = UUID()
+            // A sibling is a live, unspent UTXO — even when it is created
+            // while retiring the record whose tracked UTXO was spent.
+            s.isSpent = false
+            s.fundingTxid = utxo.txid
+            s.fundingVout = utxo.vout
+            s.fundingAmount = utxo.value
+            let confirmed = utxo.status?.confirmed == true
+            s.confirmedAmount = confirmed ? utxo.value : 0
+            s.unconfirmedAmount = confirmed ? 0 : utxo.value
+            s.fundingConfirmed = confirmed
+            s.spendTxid = nil
+            s.retiredIncomingAmount = nil
+            s.isChange = false
+            s.lastCheckedAt = Date()
+            return s
+        }
+
+        var out: [Vault] = []
+        for vault in vaults {
+            var v = vault
             do {
-                let utxos = try await ExplorerAPI.utxos(address: vault.address, network: vault.network)
-                let confirmed = utxos.filter { $0.status?.confirmed == true }.reduce(0) { $0 + $1.value }
-                let unconfirmed = utxos.filter { $0.status?.confirmed != true }.reduce(0) { $0 + $1.value }
-                if vault.isSpent {
-                    vault.retiredIncomingAmount = (confirmed + unconfirmed) > 0 ? (confirmed + unconfirmed) : nil
-                } else if let first = utxos.first {
-                    vault.fundingTxid = first.txid
-                    vault.fundingVout = first.vout
-                    vault.fundingAmount = confirmed + unconfirmed
-                    vault.confirmedAmount = confirmed
-                    vault.unconfirmedAmount = unconfirmed
-                    vault.fundingConfirmed = confirmed > 0
-                    vault.retiredIncomingAmount = nil
-                } else if let fundingTxid = vault.fundingTxid, let fundingVout = vault.fundingVout {
-                    let spent = try await ExplorerAPI.outspend(txid: fundingTxid, vout: fundingVout, network: vault.network)
-                    if spent.spent {
-                        vault.isSpent = true
-                        vault.spendTxid = spent.txid
-                        vault.fundingAmount = 0
-                        vault.confirmedAmount = 0
-                        vault.unconfirmedAmount = 0
-                        vault.fundingConfirmed = false
+                let utxos = try await ExplorerAPI.utxos(address: v.address, network: v.network)
+                if v.isSpent {
+                    let confirmed = utxos.filter { $0.status?.confirmed == true }.reduce(0) { $0 + $1.value }
+                    let unconfirmed = utxos.filter { $0.status?.confirmed != true }.reduce(0) { $0 + $1.value }
+                    v.retiredIncomingAmount = (confirmed + unconfirmed) > 0 ? (confirmed + unconfirmed) : nil
+                } else if !utxos.isEmpty {
+                    // The UTXO this record already tracks, if still there.
+                    let tracked: ExplorerAPI.UTXO? = {
+                        guard let txid = v.fundingTxid, let vout = v.fundingVout else { return nil }
+                        return utxos.first { $0.txid == txid && $0.vout == vout }
+                    }()
+                    if let tracked {
+                        v.fundingTxid = tracked.txid
+                        v.fundingVout = tracked.vout
+                        v.fundingAmount = tracked.value
+                        let confirmed = tracked.status?.confirmed == true
+                        v.confirmedAmount = confirmed ? tracked.value : 0
+                        v.unconfirmedAmount = confirmed ? 0 : tracked.value
+                        v.fundingConfirmed = confirmed
+                        v.retiredIncomingAmount = nil
+                        claimed.insert(key(v.address, tracked))
+                        for u in utxos where !(u.txid == tracked.txid && u.vout == tracked.vout) {
+                            guard !claimed.contains(key(v.address, u)) else { continue }
+                            claimed.insert(key(v.address, u))
+                            out.append(sibling(of: v, utxo: u))
+                        }
+                    } else if v.fundingTxid != nil {
+                        // Tracked UTXO is gone but the address still has
+                        // UTXOs: it was spent. Retire this record, then
+                        // make a sibling per UTXO that is actually there.
+                        let spent = try? await ExplorerAPI.outspend(txid: v.fundingTxid!, vout: v.fundingVout!, network: v.network)
+                        v.isSpent = true
+                        v.spendTxid = spent?.txid ?? v.spendTxid
+                        v.fundingAmount = 0
+                        v.confirmedAmount = 0
+                        v.unconfirmedAmount = 0
+                        v.fundingConfirmed = false
+                        for u in utxos {
+                            guard !claimed.contains(key(v.address, u)) else { continue }
+                            claimed.insert(key(v.address, u))
+                            out.append(sibling(of: v, utxo: u))
+                        }
                     } else {
-                        vault.fundingTxid = nil
-                        vault.fundingVout = nil
-                        vault.fundingAmount = nil
-                        vault.confirmedAmount = nil
-                        vault.unconfirmedAmount = nil
-                        vault.fundingConfirmed = false
+                        // Newly funded vault: the largest UTXO is this
+                        // record's funding; the rest become siblings.
+                        let largest = utxos.max(by: { $0.value < $1.value })!
+                        v.fundingTxid = largest.txid
+                        v.fundingVout = largest.vout
+                        v.fundingAmount = largest.value
+                        let confirmed = largest.status?.confirmed == true
+                        v.confirmedAmount = confirmed ? largest.value : 0
+                        v.unconfirmedAmount = confirmed ? 0 : largest.value
+                        v.fundingConfirmed = confirmed
+                        v.retiredIncomingAmount = nil
+                        claimed.insert(key(v.address, largest))
+                        for u in utxos where !(u.txid == largest.txid && u.vout == largest.vout) {
+                            guard !claimed.contains(key(v.address, u)) else { continue }
+                            claimed.insert(key(v.address, u))
+                            out.append(sibling(of: v, utxo: u))
+                        }
+                    }
+                } else if let fundingTxid = v.fundingTxid, let fundingVout = v.fundingVout {
+                    let spent = try await ExplorerAPI.outspend(txid: fundingTxid, vout: fundingVout, network: v.network)
+                    if spent.spent {
+                        v.isSpent = true
+                        v.spendTxid = spent.txid
+                        v.fundingAmount = 0
+                        v.confirmedAmount = 0
+                        v.unconfirmedAmount = 0
+                        v.fundingConfirmed = false
+                    } else {
+                        v.fundingTxid = nil
+                        v.fundingVout = nil
+                        v.fundingAmount = nil
+                        v.confirmedAmount = nil
+                        v.unconfirmedAmount = nil
+                        v.fundingConfirmed = false
                     }
                 } else {
-                    vault.fundingAmount = nil
-                    vault.confirmedAmount = nil
-                    vault.unconfirmedAmount = nil
-                    vault.fundingConfirmed = false
+                    v.fundingAmount = nil
+                    v.confirmedAmount = nil
+                    v.unconfirmedAmount = nil
+                    v.fundingConfirmed = false
                 }
-                vault.lastCheckedAt = Date()
+                v.lastCheckedAt = Date()
             } catch {
                 // Leave the cached state; the explorer is unreachable.
             }
-            out[index] = vault
+            out.append(v)
         }
         return out
     }
@@ -451,6 +547,48 @@ final class WalletModel: ObservableObject {
 
     var fundedVaults: [Vault] {
         store.vaults.filter { !$0.isSpent && ($0.fundingAmount ?? 0) > 0 }
+    }
+
+    /// The largest amount any ONE vault can send (its balance minus the
+    /// fee is the max sendable amount). The unified total across vaults
+    /// is not spendable in one send — a PQSB spend has a single input.
+    var largestSingleVaultBalance: Int64 {
+        fundedVaults.map { $0.fundingAmount ?? 0 }.max() ?? 0
+    }
+
+    /// The smallest funded vault that can cover `amount` + the fee.
+    /// Used by Send to auto-select a covering vault instead of failing
+    /// on the vault the user happened to pick first.
+    func vaultCovering(amount: Int64) -> Vault? {
+        let fee = PQSBC.fee
+        return fundedVaults
+            .filter { ($0.fundingAmount ?? 0) >= amount + fee }
+            .min(by: { ($0.fundingAmount ?? 0) < ($1.fundingAmount ?? 0) })
+    }
+
+    /// Live check, right before solving: re-read the explorer and
+    /// confirm the vault's funding UTXO is still there and is exactly
+    /// the value the app cached. If the cached amount ever disagrees
+    /// with the chain (stale refresh, summed UTXOs, double-spend),
+    /// the send must not be built. Returns false on any doubt,
+    /// including an unreachable explorer.
+    func validateFundingUTXO(_ vault: Vault) async -> Bool {
+        guard let txid = vault.fundingTxid, let vout = vault.fundingVout,
+              let amount = vault.fundingAmount else { return false }
+        guard let utxos = try? await ExplorerAPI.utxos(address: vault.address, network: vault.network) else {
+            return false
+        }
+        return utxos.contains { $0.txid == txid && $0.vout == vout && $0.value == amount }
+    }
+
+    /// Remove a vault that was created for a send that never broadcast
+    /// (e.g. the change vault from a failed or cancelled solve). Only
+    /// removes vaults that never received funds, so a change vault from
+    /// a successful broadcast — which has a funding txid by then — is
+    /// never touched.
+    func discardUnfundedVault(_ id: UUID) {
+        store.vaults.removeAll { $0.id == id && ($0.fundingAmount ?? 0) == 0 && $0.fundingTxid == nil }
+        saveStore()
     }
 
     // MARK: lock / unlock
