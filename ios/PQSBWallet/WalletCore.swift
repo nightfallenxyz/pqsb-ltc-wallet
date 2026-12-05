@@ -3,6 +3,7 @@ import CryptoKit
 import CommonCrypto
 import LocalAuthentication
 import Security
+import BackgroundTasks
 
 // MARK: - Key derivation and encryption
 //
@@ -235,6 +236,153 @@ enum PQSBC {
     }
 }
 
+// MARK: - Background vault management
+//
+// Auto vault management is READ-ONLY with respect to the chain: it
+// checks each vault's UTXO status against the public explorer, retires
+// spent vaults, detects incoming funds, and updates balances. It never
+// spends, sweeps, or broadcasts anything — a send only ever happens
+// when Ash taps Send. It also needs NO password or session key: vault
+// addresses are plaintext in the store file, and the secrets stay
+// AES-GCM encrypted the whole time, so a background task can refresh
+// balances while the wallet is locked. The only write it does is the
+// store file itself (funding/spent/status fields).
+//
+// Runs in three places: BGAppRefreshTask (frequent, short), BGProcessingTask
+// (deferred, longer), and on every app foreground — plus manual pull-to-
+// refresh. iOS decides when background tasks actually run; there is no
+// guarantee of a schedule, so foreground refresh is the reliable one
+// and the Balance tab always shows the last refresh time.
+
+enum BackgroundVaultManager {
+    static var storeURL: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("pqsb-wallet-store.json")
+    }
+
+    /// Refresh the store file on disk without unlocking. Returns false
+    /// if there is no store yet or it cannot be read.
+    static func refreshStoreFile() async -> Bool {
+        guard let data = try? Data(contentsOf: storeURL),
+              var store = try? JSONDecoder().decode(WalletStore.self, from: data) else { return false }
+        store.vaults = await refreshVaults(store.vaults)
+        store.lastBackgroundRefreshAt = Date()
+        guard let out = try? JSONEncoder().encode(store) else { return false }
+        try? out.write(to: storeURL, options: [.atomic])
+        return true
+    }
+
+    /// The vault-state rules, shared by the background task and the
+    /// foreground model. Pure over the vault list + explorer reads:
+    /// - Unspent vault with UTXO(s): funding = sum of all UTXOs at the
+    ///   address, split into confirmed / unconfirmed by the explorer's
+    ///   `status.confirmed` (a mempool spend's change is pending, not
+    ///   confirmed, until a block includes it).
+    /// - Unspent vault with no UTXO and a known funding UTXO: ask the
+    ///   explorer whether that UTXO was spent (`/tx/{txid}/outspend/
+    ///   {vout}`). If spent, retire the vault (never reuse) and record
+    ///   the spend txid. If not spent, the vault is simply unfunded
+    ///   (funding never arrived, or the explorer is stale).
+    /// - Spent vault with UTXO(s): coins arrived after retirement.
+    ///   Record them in `retiredIncomingAmount` and surface them in
+    ///   the UI — never count them in the balance, never hide them.
+    /// - On any explorer error, leave that vault exactly as cached.
+    static func refreshVaults(_ vaults: [Vault]) async -> [Vault] {
+        var out = vaults
+        for index in out.indices {
+            var vault = out[index]
+            do {
+                let utxos = try await ExplorerAPI.utxos(address: vault.address, network: vault.network)
+                let confirmed = utxos.filter { $0.status?.confirmed == true }.reduce(0) { $0 + $1.value }
+                let unconfirmed = utxos.filter { $0.status?.confirmed != true }.reduce(0) { $0 + $1.value }
+                if vault.isSpent {
+                    vault.retiredIncomingAmount = (confirmed + unconfirmed) > 0 ? (confirmed + unconfirmed) : nil
+                } else if let first = utxos.first {
+                    vault.fundingTxid = first.txid
+                    vault.fundingVout = first.vout
+                    vault.fundingAmount = confirmed + unconfirmed
+                    vault.confirmedAmount = confirmed
+                    vault.unconfirmedAmount = unconfirmed
+                    vault.fundingConfirmed = confirmed > 0
+                    vault.retiredIncomingAmount = nil
+                } else if let fundingTxid = vault.fundingTxid, let fundingVout = vault.fundingVout {
+                    let spent = try await ExplorerAPI.outspend(txid: fundingTxid, vout: fundingVout, network: vault.network)
+                    if spent.spent {
+                        vault.isSpent = true
+                        vault.spendTxid = spent.txid
+                        vault.fundingAmount = 0
+                        vault.confirmedAmount = 0
+                        vault.unconfirmedAmount = 0
+                        vault.fundingConfirmed = false
+                    } else {
+                        vault.fundingTxid = nil
+                        vault.fundingVout = nil
+                        vault.fundingAmount = nil
+                        vault.confirmedAmount = nil
+                        vault.unconfirmedAmount = nil
+                        vault.fundingConfirmed = false
+                    }
+                } else {
+                    vault.fundingAmount = nil
+                    vault.confirmedAmount = nil
+                    vault.unconfirmedAmount = nil
+                    vault.fundingConfirmed = false
+                }
+                vault.lastCheckedAt = Date()
+            } catch {
+                // Leave the cached state; the explorer is unreachable.
+            }
+            out[index] = vault
+        }
+        return out
+    }
+}
+
+enum BackgroundVaultScheduler {
+    static let refreshID = "com.pqsb.litecoin.wallet.refresh"
+    static let processingID = "com.pqsb.litecoin.wallet.processing"
+
+    /// Register the background tasks. Call once, at app launch, before
+    /// the app finishes launching — BGTaskScheduler requires it.
+    /// Re-schedules after every run, so the next refresh is queued.
+    static func register() {
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: refreshID, using: nil) { task in
+            scheduleRefresh()
+            Task {
+                await BackgroundVaultManager.refreshStoreFile()
+                (task as? BGAppRefreshTask)?.setTaskCompleted(success: true)
+            }
+            task.expirationHandler = { (task as? BGAppRefreshTask)?.setTaskCompleted(success: false) }
+        }
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: processingID, using: nil) { task in
+            scheduleProcessing()
+            Task {
+                await BackgroundVaultManager.refreshStoreFile()
+                (task as? BGProcessingTask)?.setTaskCompleted(success: true)
+            }
+            task.expirationHandler = { (task as? BGProcessingTask)?.setTaskCompleted(success: false) }
+        }
+        scheduleRefresh()
+        scheduleProcessing()
+    }
+
+    /// Frequent, short refresh (iOS grants ~30 s). Earliest in 15 min.
+    static func scheduleRefresh() {
+        let request = BGAppRefreshTaskRequest(identifier: refreshID)
+        request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+        try? BGTaskScheduler.shared.submit(request)
+    }
+
+    /// Deferred, longer refresh (iOS grants minutes). Earliest in 1 h.
+    static func scheduleProcessing() {
+        let request = BGProcessingTaskRequest(identifier: processingID)
+        request.requiresNetworkConnectivity = true
+        request.earliestBeginDate = Date(timeIntervalSinceNow: 60 * 60)
+        try? BGTaskScheduler.shared.submit(request)
+    }
+}
+
 // MARK: - Wallet model
 
 @MainActor
@@ -258,8 +406,47 @@ final class WalletModel: ObservableObject {
 
     var network: PQSBNetwork { store.network }
 
+    /// ONE unified balance: every unspent vault, added together.
     var totalBalance: Int64 {
         store.vaults.filter { !$0.isSpent }.reduce(0) { $0 + $1.balanceLitoshis }
+    }
+
+    /// Confirmed part of the unified balance (in a block).
+    var confirmedBalance: Int64 {
+        store.vaults.reduce(0) { $0 + $1.confirmedBalance }
+    }
+
+    /// Mempool part of the unified balance — shown separately, never
+    /// counted as confirmed. A spend still in the mempool leaves its
+    /// change here until a block includes it.
+    var unconfirmedBalance: Int64 {
+        store.vaults.reduce(0) { $0 + $1.unconfirmedBalance }
+    }
+
+    /// Vaults that were spent/retired and then received funds anyway.
+    /// Surfaced as a warning in the Balance tab — never hidden.
+    var retiredVaultsWithIncoming: [Vault] {
+        store.vaults.filter { $0.isSpent && ($0.retiredIncomingAmount ?? 0) > 0 }
+    }
+
+    /// The vault currently offered on the Receive tab, if it is still
+    /// unfunded and unspent.
+    var currentReceiveVault: Vault? {
+        guard let id = store.currentReceiveVaultID else { return nil }
+        return store.vaults.first { $0.id == id && !$0.isSpent && ($0.fundingAmount ?? 0) == 0 }
+    }
+
+    /// Make sure the Receive tab always offers a fresh, unfunded vault.
+    /// Called when Receive appears and when a refresh finds the current
+    /// receive vault funded. Never reuses a funded, spent, or retired
+    /// vault as the receive address.
+    func ensureFreshReceiveVault() {
+        guard isUnlocked else { return }
+        if currentReceiveVault != nil { return }
+        if let vault = createVault() {
+            store.currentReceiveVaultID = vault.id
+            saveStore()
+        }
     }
 
     var fundedVaults: [Vault] {
@@ -390,30 +577,29 @@ final class WalletModel: ObservableObject {
         saveStore()
     }
 
-    // MARK: balances
+    // MARK: balances (auto vault management)
 
+    /// Refresh every vault against the explorer, using the same rules as
+    /// the background task (see BackgroundVaultManager). Change vaults
+    /// need no special handling here: a change vault is just a vault
+    /// whose funding UTXO is the spend's change output, so the refresh
+    /// picks it up and tracks it like any other vault — no user action.
+    /// If the current receive vault was funded by this refresh, a fresh
+    /// receive vault is generated immediately, so Receive never offers
+    /// the funded one again.
     func refreshBalances() async {
         guard isUnlocked else { return }
         isBusy = true
         defer { isBusy = false }
-        for index in store.vaults.indices where !store.vaults[index].isSpent {
-            let vault = store.vaults[index]
-            do {
-                let utxos = try await ExplorerAPI.utxos(address: vault.address, network: vault.network)
-                if let first = utxos.first {
-                    store.vaults[index].fundingTxid = first.txid
-                    store.vaults[index].fundingVout = first.vout
-                    store.vaults[index].fundingAmount = first.value
-                } else {
-                    store.vaults[index].fundingTxid = nil
-                    store.vaults[index].fundingVout = nil
-                    store.vaults[index].fundingAmount = nil
-                }
-            } catch {
-                // Leave the cached balance; the explorer is unreachable.
-                lastError = "Could not reach the Litecoin explorer. Showing the last known balance."
-            }
-        }
+        let currentID = store.currentReceiveVaultID
+        let wasFunded = store.vaults.first { $0.id == currentID }?.fundingAmount ?? 0
+        store.vaults = await BackgroundVaultManager.refreshVaults(store.vaults)
+        store.lastBackgroundRefreshAt = Date()
         saveStore()
+        if let id = currentID,
+           let vault = store.vaults.first(where: { $0.id == id }),
+           (vault.fundingAmount ?? 0) > 0, wasFunded == 0 {
+            ensureFreshReceiveVault()
+        }
     }
 }

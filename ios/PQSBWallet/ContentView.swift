@@ -1,4 +1,19 @@
 import SwiftUI
+import CoreImage
+
+/// QR code image for a receive address, generated on-device with
+/// CoreImage — no network, no library.
+func qrImage(for string: String) -> UIImage? {
+    guard let data = string.data(using: .utf8),
+          let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+    filter.setValue(data, forKey: "inputMessage")
+    filter.setValue("M", forKey: "inputCorrectionLevel")
+    guard let output = filter.outputImage else { return nil }
+    let scaled = output.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
+    let context = CIContext()
+    guard let cg = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+    return UIImage(cgImage: cg)
+}
 
 // MARK: - App root
 
@@ -99,6 +114,7 @@ struct LockView: View {
 struct MainTabs: View {
     @ObservedObject var model: WalletModel
     @ObservedObject var solver: SolveEngine
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         TabView {
@@ -113,6 +129,16 @@ struct MainTabs: View {
             AboutView(model: model)
                 .tabItem { Label("About", systemImage: "info.circle") }
         }
+        // Auto vault management, foreground leg: every time the app
+        // comes to the foreground, re-check every vault against the
+        // explorer. Background tasks do the same while the app is
+        // suspended, but iOS decides their schedule — foreground is
+        // the reliable one.
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                Task { await model.refreshBalances() }
+            }
+        }
     }
 }
 
@@ -125,14 +151,51 @@ struct BalanceView: View {
         NavigationView {
             List {
                 Section {
-                    Text(LTC.format(model.totalBalance))
+                    // ONE unified balance: every unspent vault, added
+                    // together. Confirmed and unconfirmed (mempool) are
+                    // shown separately — pending is never counted as
+                    // confirmed. The per-vault breakdown is below, not
+                    // the headline.
+                    Text(LTC.format(model.confirmedBalance))
                         .font(.largeTitle).bold()
+                    if model.unconfirmedBalance > 0 {
+                        Text("Pending (unconfirmed): \(LTC.format(model.unconfirmedBalance))")
+                            .font(.callout)
+                            .foregroundColor(.orange)
+                    }
                     Text(model.network.displayName)
                         .font(.subheadline)
                         .foregroundColor(.secondary)
+                    if let last = model.store.lastBackgroundRefreshAt {
+                        Text("Vaults auto-managed in the background. Last checked \(last, style: .relative) ago.")
+                            .font(.callout)
+                            .foregroundColor(.secondary)
+                    } else {
+                        Text("Vaults auto-managed in the background — balances refresh when the app opens and while it is suspended.")
+                            .font(.callout)
+                            .foregroundColor(.secondary)
+                    }
                     Text("Funds sit in one-use PQSB vaults, not normal addresses. Each vault holds one UTXO and is spent once, then retired.")
                         .font(.callout)
                         .foregroundColor(.secondary)
+                }
+                if !model.retiredVaultsWithIncoming.isEmpty {
+                    Section {
+                        ForEach(model.retiredVaultsWithIncoming) { vault in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("⚠ Funds sent to a retired vault")
+                                    .font(.callout).bold()
+                                    .foregroundColor(.red)
+                                Text(vault.address)
+                                    .font(.system(.callout, design: .monospaced))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text("\(LTC.format(vault.retiredIncomingAmount ?? 0)) arrived after this vault was spent. It is not in your balance above, and the app does not re-spend retired vaults — do not send more to this address.")
+                                    .font(.callout)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
                 }
                 Section("Vaults") {
                     if model.store.vaults.isEmpty {
@@ -148,7 +211,7 @@ struct BalanceView: View {
                             HStack {
                                 Text(LTC.format(vault.balanceLitoshis))
                                 Spacer()
-                                Text(vault.isSpent ? "Spent — retired" : (vault.fundingTxid == nil ? "Unfunded" : "Funded"))
+                                Text(vault.statusLabel)
                                     .foregroundColor(vault.isSpent ? .secondary : .green)
                             }
                             .font(.callout)
@@ -177,7 +240,6 @@ struct BalanceView: View {
 
 struct ReceiveView: View {
     @ObservedObject var model: WalletModel
-    @State private var latestAddress: String?
     @State private var copied = false
 
     var body: some View {
@@ -186,29 +248,42 @@ struct ReceiveView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     Text("Receive into a fresh PQSB vault")
                         .font(.headline)
-                    Text("Each receipt gets its own level-80 vault. A vault holds one UTXO and is spent once — change from a send goes to a new vault, never back to a spent one.")
+                    Text("A new address is made for every receive — each receipt gets its own level-80 vault. A vault holds one UTXO and is spent once — change from a send goes to a new vault, never back to a spent one. The last address stays valid until it is spent, but this screen always offers a new one.")
                         .font(.callout)
                         .foregroundColor(.secondary)
-                    if let address = latestAddress ?? model.store.vaults.last(where: { !$0.isSpent && $0.fundingTxid == nil })?.address {
-                        Text(address)
+                    if let vault = model.currentReceiveVault {
+                        if let qr = qrImage(for: vault.address) {
+                            Image(uiImage: qr)
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 220, height: 220)
+                                .padding()
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: 12))
+                                .frame(maxWidth: .infinity, alignment: .center)
+                        }
+                        Text(vault.address)
                             .font(.system(.body, design: .monospaced))
                             .padding()
                             .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
                         HStack {
                             Button(copied ? "Copied" : "Copy address") {
-                                UIPasteboard.general.string = address
+                                UIPasteboard.general.string = vault.address
                                 copied = true
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
                             }
                             .buttonStyle(.borderedProminent)
-                            Button("New vault") { makeVault() }
+                            Button("New vault") { model.ensureFreshReceiveVault() }
                                 .buttonStyle(.bordered)
                         }
-                        Text(model.network.displayName)
+                        Text("\(model.network.displayName) • \(vault.statusLabel)")
+                            .font(.callout)
+                            .foregroundColor(.secondary)
+                        Text("This address is checked automatically in the background. Once funds arrive, the next address shown here is a fresh vault.")
                             .font(.callout)
                             .foregroundColor(.secondary)
                     } else {
-                        Button("Make my first vault") { makeVault() }
+                        Button("Make my first vault") { model.ensureFreshReceiveVault() }
                             .buttonStyle(.borderedProminent)
                     }
                     if let error = model.lastError {
@@ -221,12 +296,12 @@ struct ReceiveView: View {
                 .padding()
             }
             .navigationTitle("Receive")
-        }
-    }
-
-    private func makeVault() {
-        if let vault = model.createVault() {
-            latestAddress = vault.address
+            .onAppear {
+                // Always offer a fresh address: if the current one was
+                // funded since last time, this generates the next vault.
+                model.ensureFreshReceiveVault()
+                Task { await model.refreshBalances() }
+            }
         }
     }
 }
@@ -496,6 +571,13 @@ struct SendView: View {
                 model.store.vaults[index].fundingTxid = txid
                 model.store.vaults[index].fundingVout = 1
                 model.store.vaults[index].fundingAmount = changeAmount
+                model.store.vaults[index].isChange = true
+                // Change starts unconfirmed: the background refresh
+                // confirms it (and tracks the vault) once a block
+                // includes the spend.
+                model.store.vaults[index].fundingConfirmed = false
+                model.store.vaults[index].confirmedAmount = 0
+                model.store.vaults[index].unconfirmedAmount = changeAmount
             }
             model.store.history.append(HistoryEntry(id: UUID(), date: Date(), kind: "send", txid: txid,
                                                     amountLitoshis: amount,
@@ -520,11 +602,44 @@ struct HistoryView: View {
     var body: some View {
         NavigationView {
             List {
-                if model.store.history.isEmpty {
-                    Text("No sends yet.")
-                        .foregroundColor(.secondary)
+                Section("Vaults") {
+                    if model.store.vaults.isEmpty {
+                        Text("No vaults yet.")
+                            .foregroundColor(.secondary)
+                    }
+                    ForEach(model.store.vaults) { vault in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(vault.address)
+                                .font(.system(.callout, design: .monospaced))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Text("\(LTC.format(vault.balanceLitoshis)) • \(vault.statusLabel)")
+                                .font(.callout)
+                                .foregroundColor(.secondary)
+                            if let fundingTxid = vault.fundingTxid {
+                                Link("Funding \(fundingTxid.prefix(12))…",
+                                     destination: ExplorerAPI.explorerTxURL(txid: fundingTxid, network: model.network))
+                                    .font(.caption)
+                            }
+                            if let spendTxid = vault.spendTxid {
+                                Link("Spend \(spendTxid.prefix(12))…",
+                                     destination: ExplorerAPI.explorerTxURL(txid: spendTxid, network: model.network))
+                                    .font(.caption)
+                            }
+                            if let checked = vault.lastCheckedAt {
+                                Text("Last checked \(checked, style: .relative) ago")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
                 }
-                ForEach(model.store.history.reversed()) { entry in
+                Section("Sends") {
+                    if model.store.history.isEmpty {
+                        Text("No sends yet.")
+                            .foregroundColor(.secondary)
+                    }
+                    ForEach(model.store.history.reversed()) { entry in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
                             Text(entry.kind.capitalized)
@@ -542,6 +657,7 @@ struct HistoryView: View {
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
+                }
                 }
             }
             .navigationTitle("History")
@@ -586,7 +702,7 @@ struct AboutView: View {
                         .foregroundColor(.secondary)
                 }
                 Section("What this is") {
-                    Text("A Litecoin wallet where every send is a level-80 PQSB spend: the funds sit in a hash-based vault, and spending means solving a puzzle on this phone (about 4 billion tries on average) and revealing the secret numbers. No private server is involved — the phone talks only to public Litecoin explorer APIs for balances and broadcast.")
+                    Text("A Litecoin wallet where every send is a level-80 PQSB spend: the funds sit in a hash-based vault, and spending means solving a puzzle on this phone (about 4 billion tries on average) and revealing the secret numbers. Vaults are auto-managed in the background: the app checks every vault against the explorer when it opens and while it is suspended, retires spent vaults, tracks change vaults, and always offers a fresh address for each receive. The Balance tab shows one total — confirmed and unconfirmed (pending) separately. No private server is involved — the phone talks only to public Litecoin explorer APIs for balances and broadcast.")
                     Text("Honest limits: PQSB is experimental, unaudited research with no machine-checked proof. It is quantum-resistant, not uncrackable and not quantum-proof. The puzzle mechanism itself uses ECDSA verification to read the transaction — there is a normal ECDSA signature in every PQSB spend. Grover's algorithm would in theory square-root a brute-force search, so the 2^-80 figure is classical. Never put in more than you can afford to lose.")
                     Text("Each vault is one-use. The solve takes minutes, the phone gets warm, and a send cannot be fee-bumped once broadcast. Version 0.1.0 — all local.")
                 }

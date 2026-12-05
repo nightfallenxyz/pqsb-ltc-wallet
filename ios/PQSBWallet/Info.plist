@@ -22,6 +22,16 @@
 	<true/>
 	<key>NSFaceIDUsageDescription</key>
 	<string>PQSB Wallet can use Face ID to unlock the wallet on this phone, instead of typing your password each time.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>fetch</string>
+		<string>processing</string>
+	</array>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.pqsb.litecoin.wallet.refresh</string>
+		<string>com.pqsb.litecoin.wallet.processing</string>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

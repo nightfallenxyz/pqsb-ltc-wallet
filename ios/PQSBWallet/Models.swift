@@ -55,8 +55,52 @@ struct Vault: Codable, Identifiable {
     var fundingAmount: Int64?
     /// Spend txid, once broadcast.
     var spendTxid: String?
+    /// Confirmed part of the funding UTXO(s) (in a block). Nil on vaults
+    /// created before this field existed — the accessors below fall back
+    /// to `fundingConfirmed` / `fundingAmount` for those.
+    var confirmedAmount: Int64?
+    /// Mempool (unconfirmed) part of the funding UTXO(s).
+    var unconfirmedAmount: Int64?
+    /// Whether the funding UTXO is confirmed. A spend that is still in
+    /// the mempool (like tx 06b72103… at first check) is unconfirmed:
+    /// its change is pending, not confirmed, until a block includes it.
+    var fundingConfirmed: Bool = false
+    var lastCheckedAt: Date?
+    /// Funds sent to this vault AFTER it was spent/retired. Surfaced in
+    /// the UI as a warning, never silently hidden or counted in the
+    /// balance — a retired vault must never be reused as a receive
+    /// address, but coins sent to it by mistake are still real coins.
+    var retiredIncomingAmount: Int64?
+    /// True if this vault was created as change from a send.
+    var isChange: Bool = false
 
     var balanceLitoshis: Int64 { isSpent ? 0 : (fundingAmount ?? 0) }
+
+    /// Confirmed balance of this vault (0 when spent or unconfirmed).
+    var confirmedBalance: Int64 {
+        isSpent ? 0 : (confirmedAmount ?? (fundingConfirmed ? (fundingAmount ?? 0) : 0))
+    }
+
+    /// Unconfirmed (mempool) balance of this vault.
+    var unconfirmedBalance: Int64 {
+        isSpent ? 0 : (unconfirmedAmount ?? (fundingConfirmed ? 0 : (fundingAmount ?? 0)))
+    }
+
+    /// One-line status for the vault list, including the retired-incoming
+    /// warning and whether the vault is change from a send.
+    var statusLabel: String {
+        if isSpent {
+            if let incoming = retiredIncomingAmount, incoming > 0 {
+                return "Spent — retired ⚠ \(LTC.format(incoming)) sent here after spending"
+            }
+            return "Spent — retired"
+        }
+        let role = isChange ? " • change" : ""
+        if (fundingAmount ?? 0) > 0 {
+            return (fundingConfirmed ? "Funded • confirmed" : "Funded • unconfirmed") + role
+        }
+        return "Unfunded" + role
+    }
 }
 
 struct HistoryEntry: Codable, Identifiable {
@@ -79,6 +123,15 @@ struct WalletStore: Codable {
     /// holds that one key). Per-vault salts would have made Face ID unable
     /// to decrypt later vaults.
     var salt: Data = Data()
+    /// The vault currently shown on the Receive tab. Always an unfunded,
+    /// unspent vault: as soon as it is funded, a fresh one is generated
+    /// and this moves to it, so the same receive address is never shown
+    /// twice. Older receive vaults stay valid until spent, they are just
+    /// no longer offered as the receive address.
+    var currentReceiveVaultID: UUID?
+    /// When vaults were last checked against the explorer, foreground or
+    /// background. Shown in the Balance tab so "auto-managed" is visible.
+    var lastBackgroundRefreshAt: Date?
 }
 
 enum LTC {

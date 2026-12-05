@@ -44,6 +44,22 @@ enum ExplorerAPI {
         return try await get(url)
     }
 
+    /// Outspend info for one UTXO: whether it has been spent, and by
+    /// which transaction. Used by the background vault manager to retire
+    /// a vault whose funding UTXO is gone even if the app never saw the
+    /// spend broadcast (e.g. the app was killed mid-send).
+    struct Outspend: Decodable {
+        var spent: Bool
+        var txid: String?
+        var vin: Int?
+        var status: UTXO.Status?
+    }
+
+    static func outspend(txid: String, vout: Int, network: PQSBNetwork) async throws -> Outspend {
+        let url = URL(string: "\(network.explorerBase)/tx/\(txid)/outspend/\(vout)")!
+        return try await get(url)
+    }
+
     /// The exact JSON-RPC request body for an XChain `broadcast_tx` call.
     /// This must match the proven call used by the PC/web wallet and by the
     /// mainnet/testnet PQSB runs: `params` is an OBJECT with a `tx_hex`

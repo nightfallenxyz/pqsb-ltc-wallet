@@ -48,6 +48,49 @@ No private wallet server, no account, no custodial backend. The phone talks
 to the public internet only for explorer reads and broadcast — the same two
 public APIs the proven mainnet/testnet runs used.
 
+## Auto vault management + one balance (2026-12-05)
+
+Vaults manage themselves in the background; the user sees one balance.
+
+- **One unified balance.** The Balance tab shows a single total across
+  every unspent vault — confirmed as the headline, unconfirmed (mempool)
+  shown separately underneath and never counted as confirmed. A spend
+  still in the mempool (like tx 06b72103… at first check) leaves its
+  change in "pending" until a block includes it. The per-vault list is
+  still there below, with each vault's status (Funded • confirmed /
+  unconfirmed, Unfunded, Spent — retired, change).
+- **Background refresh.** `BackgroundVaultManager` (WalletCore.swift)
+  re-checks every vault against litecoinspace.org: UTXO status per
+  vault, spent detection via `/tx/{txid}/outspend/{vout}` (so a vault
+  is retired even if the app was killed mid-send), and change-vault
+  tracking — a change vault is just a vault whose funding UTXO is the
+  spend's change output, so it is picked up automatically, no user
+  action. Runs as a BGAppRefreshTask (15 min), a BGProcessingTask
+  (1 h), and on every app foreground; the Balance tab shows the last
+  refresh time, because iOS decides when background tasks actually run
+  and there is no guaranteed schedule.
+- **Read-only, no password needed.** The background refresh only reads
+  vault addresses (plaintext in the store) and updates funding/spent
+  fields. It never spends, sweeps, or broadcasts, and it never decrypts
+  a vault secret — so it can run while the wallet is locked. A send
+  only ever happens when Ash taps Send.
+- **Fresh address per receive.** The Receive tab always offers a fresh
+  level-80 vault (address + on-device QR code). As soon as the offered
+  vault is funded, the next one is generated and offered instead — the
+  same address is never shown twice, and a spent/retired vault is never
+  offered. Older receive addresses stay valid until spent.
+- **Funds sent to a retired vault are flagged, not hidden.** If coins
+  arrive at a spent vault, the Balance tab shows a red warning with
+  the amount. They are not counted in the balance, and the app does
+  not re-spend retired vaults — do not send more to that address.
+
+`ios/tests/test_vault_manager.py` checks the rules on the host (31
+checks, including the 06b72103… unconfirmed-spend fixture): unified
+confirmed/pending split, change-vault tracking, outspend retirement,
+retired-incoming flagging, and the fresh-receive rule, plus source
+invariants (background identifiers, no broadcast/decrypt in the
+background path). It broadcasts nothing and touches no network.
+
 ## Architecture: why CPU ARM-SHA, not Metal
 
 The proven solver is `solver/search.cu` (C/CPU) plus `qsb2/solver.py`. Two
