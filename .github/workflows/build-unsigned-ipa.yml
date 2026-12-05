@@ -57,6 +57,7 @@ jobs:
             -project "$PROJECT_PATH" \
             -scheme "$SCHEME" \
             -configuration Release \
+            -sdk iphoneos \
             -destination "generic/platform=iOS" \
             -archivePath "build/PQSBWallet.xcarchive" \
             CODE_SIGNING_ALLOWED=NO \
