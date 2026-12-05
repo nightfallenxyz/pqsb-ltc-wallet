@@ -48,8 +48,6 @@ struct Vault: Codable, Identifiable {
     var createdAt: Date
     /// AES-GCM sealed box (combined form: nonce + ciphertext + tag).
     var encryptedSecret: Data
-    /// PBKDF2 salt for this vault.
-    var salt: Data
     var isSpent: Bool
     /// Funding UTXO, once seen on-chain.
     var fundingTxid: String?
@@ -76,6 +74,11 @@ struct WalletStore: Codable {
     var vaults: [Vault] = []
     var history: [HistoryEntry] = []
     var network: PQSBNetwork = .testnet
+    /// PBKDF2 salt for the whole store. One derived key decrypts every
+    /// vault, which is what makes Face ID unlock possible (the Keychain
+    /// holds that one key). Per-vault salts would have made Face ID unable
+    /// to decrypt later vaults.
+    var salt: Data = Data()
 }
 
 enum LTC {
