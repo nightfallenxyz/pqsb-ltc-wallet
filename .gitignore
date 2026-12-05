@@ -1,0 +1,8 @@
+data/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+*.enc.json
+vaults*.json
+*.log

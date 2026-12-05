@@ -1,0 +1,85 @@
+# Build unsigned IPA (GitHub Actions)
+#
+# Builds the PQSB Litecoin Wallet iOS app on a macOS GitHub runner with
+# xcodebuild, with signing disabled, then packages the .app as an unsigned
+# .ipa (Payload/<App>.app zipped) and uploads it as a workflow artifact.
+#
+# Repo layout assumed: THIS wallet folder is the repo root, so this file
+# lives at .github/workflows/build-unsigned-ipa.yml in the repo.
+# If instead the whole pqsb-ltc folder is the repo root, move this file to
+# pqsb-ltc/.github/workflows/build-unsigned-ipa.yml and change
+# PROJECT_PATH below to wallet/ios/PQSBWallet.xcodeproj
+# (the archive / Payload steps use paths relative to the repo root).
+#
+# Trigger: push to main that touches ios/**, or manual Run workflow.
+# What it does NOT do: sign the app, publish to TestFlight / App Store,
+# or make an IPA that installs directly on a stock iPhone. See
+# ios/README.md "Installing the unsigned IPA" — it needs re-signing /
+# sideloading (AltStore / SideStore with a free Apple ID, or a developer
+# account). That is an Apple platform limit, not a bug in this workflow.
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ios/**"
+      - ".github/workflows/build-unsigned-ipa.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-unsigned-ipa:
+    name: Build unsigned IPA
+    runs-on: macos-15
+    env:
+      PROJECT_PATH: ios/PQSBWallet.xcodeproj
+      SCHEME: PQSBWallet
+      BUNDLE_ID: com.pqsb.litecoin.wallet
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: |
+          xcodebuild -version
+          xcrun --find xcodebuild
+
+      - name: List schemes (fails early if the project/scheme is wrong)
+        run: |
+          xcodebuild -list -project "$PROJECT_PATH"
+
+      - name: Archive (no signing)
+        run: |
+          xcodebuild archive \
+            -project "$PROJECT_PATH" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "build/PQSBWallet.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH="build/PQSBWallet.xcarchive/Products/Applications/PQSBWallet.app"
+          test -d "$APP_PATH" || { echo "ERROR: .app not found at $APP_PATH"; find build -maxdepth 4 -type d | head -50; exit 1; }
+          # Sanity: the packaged app must be the expected bundle id.
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_PATH/Info.plist"
+          rm -rf Payload PQSBWallet-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r -y PQSBWallet-unsigned.ipa Payload
+          ls -lh PQSBWallet-unsigned.ipa
+          unzip -l PQSBWallet-unsigned.ipa | head -20
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PQSBWallet-unsigned-ipa
+          path: PQSBWallet-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30

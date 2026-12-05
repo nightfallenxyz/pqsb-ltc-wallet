@@ -1,0 +1,58 @@
+{
+  "started": "2026-12-05T19:09:37Z",
+  "funding_source": {
+    "txid": "c0a4769c2ce6dc6a6fa269b36794a09f93f709b994466d03c28517321904bb23",
+    "fullTxid": "c0a4769c2ce6dc6a6fa269b36794a09f93f709b994466d03c28517321904bb23",
+    "vout": 1,
+    "value": "989630",
+    "height": 5108754,
+    "coinbase": false,
+    "confirmations": 163,
+    "amount": "0.00989630",
+    "scriptPubKey": "0014de63851a4b784748044a718e7696a7ddd63ed061"
+  },
+  "vault_funding_tx": {
+    "txid": "f3c926518e53289c1e3d036746a2e7481eff39c88a2b37539789a97b44b88cb1",
+    "fee": 370,
+    "vsize": 153,
+    "confirmations": 1,
+    "block_height": 5108917
+  },
+  "pqsb_spend": {
+    "spend_txid": "c1bf217681d30ff5a653db89a6c0e89bcb0ce36c363a37c37ad1b4ef90b0519f",
+    "vsize": 1103,
+    "witness_items": 51,
+    "tries": 6382682112,
+    "seconds": 687.0800000000002,
+    "broadcast_route": "xchain",
+    "change_vault_id": "6bc3efaa-5467-4efc-a608-1aff2e0161f0",
+    "solve_wall_s": 711,
+    "destination_utxo": {
+      "txid": "f3c926518e53289c1e3d036746a2e7481eff39c88a2b37539789a97b44b88cb1",
+      "fullTxid": "f3c926518e53289c1e3d036746a2e7481eff39c88a2b37539789a97b44b88cb1",
+      "vout": 1,
+      "value": "889260",
+      "height": 5108917,
+      "coinbase": false,
+      "confirmations": 16,
+      "amount": "0.00889260",
+      "scriptPubKey": "0014de63851a4b784748044a718e7696a7ddd63ed061"
+    },
+    "change_utxo": {
+      "txid": "c1bf217681d30ff5a653db89a6c0e89bcb0ce36c363a37c37ad1b4ef90b0519f",
+      "fullTxid": "c1bf217681d30ff5a653db89a6c0e89bcb0ce36c363a37c37ad1b4ef90b0519f",
+      "vout": 1,
+      "value": "48000",
+      "height": 5108934,
+      "coinbase": false,
+      "confirmations": 2,
+      "amount": "0.00048000",
+      "scriptPubKey": "00207ff48842b7646cb750e7006d79fcf11f70ee82f3df7fee61f920b083098f1213"
+    },
+    "blocktailor_page_bytes": 11342,
+    "blocktailor_shows_txid": true,
+    "vault_retired": true,
+    "change_vault_funded": true
+  },
+  "status": "TESTNET WALLET CYCLE PASSED"
+}

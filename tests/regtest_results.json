@@ -1,0 +1,31 @@
+{
+  "started": "2026-12-05T18:46:52Z",
+  "exact_send": {
+    "spend_txid": "16b34e03a428dd94a100210871115fec9b9959b8a3de12104580ed9ff62b4e3e",
+    "vsize": 1060,
+    "witness_items": 51,
+    "tries": 7469006848,
+    "seconds": 806.1499999999999,
+    "solve_wall_s": 811,
+    "block": "5be8cbb2817fb8fbe5dba96ab5ec33c663f7c34191c616c172b8bccb9ed93896",
+    "confirmations": 1,
+    "vault_retired": true
+  },
+  "change_send": {
+    "spend_txid": "c47b5075a561be0e162d3a4ae882e8980ea51b35f1aeabc2b7fb66963f289b86",
+    "vsize": 1103,
+    "tries": 3293577216,
+    "seconds": 358.0,
+    "change_vault_id": "593fbcb0-f15c-4c6a-9e97-93f1ca0ad66f",
+    "solve_wall_s": 361,
+    "block": "e21643a6623502d368b519048c64c07ee7864e3edb57f03d0a5e3d4293f22a8b",
+    "change_onchain_verified": true,
+    "change_address": "rltc1qkqgaejvxhvex4h2r4gzvuwk0wdh49ycawngjmym2f67rgay5sn0qj562he"
+  },
+  "cancel": {
+    "job_id": "f93903e2-2d0d-4129-b56c-e05922a25b40",
+    "status": "cancelled",
+    "vault_still_unspent": true
+  },
+  "status": "ALL REGTEST STEPS PASSED"
+}

@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a0e18">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="PQSB Wallet">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<link rel="icon" type="image/png" href="/icons/icon-192.png">
+<title>PQSB Litecoin Wallet</title>
+<style>
+  :root{color-scheme:light dark}
+  *{box-sizing:border-box}
+  html{-webkit-text-size-adjust:100%}
+  body{font-family:system-ui,-apple-system,sans-serif;max-width:720px;margin:0 auto;padding:calc(env(safe-area-inset-top,0px) + 1em) 1em calc(env(safe-area-inset-bottom,0px) + 2em);line-height:1.5;font-size:17px}
+  h1{font-size:1.6em;margin:.2em 0} h2{font-size:1.2em;margin:.2em 0}
+  .warn{background:#fff3cd;border:1px solid #d4a017;padding:1em;border-radius:12px;color:#222}
+  .demo{background:#ffe0e0;border:1px solid #c00;padding:.75em 1em;border-radius:12px}
+  label{display:block;margin:.8em 0 .25em;font-weight:600}
+  input,button{padding:.7em .8em;font-size:16px;min-height:48px;border-radius:10px}
+  input{width:100%;border:1px solid #888;background:inherit;color:inherit}
+  button{cursor:pointer;width:100%;margin:.4em 0}
+  button.secondary{width:auto}
+  #log{white-space:pre-wrap;word-break:break-word;background:#f4f4f4;padding:1em;border-radius:12px;color:#111}
+  .card{border:1px solid #888;border-radius:12px;padding:1em;margin:1em 0}
+  code{word-break:break-all}
+  .addr{word-break:break-all;font-family:ui-monospace,monospace;font-size:.9em}
+  #progressWrap{display:none;background:#ddd;border-radius:8px;height:14px;overflow:hidden;margin:.6em 0}
+  #progressBar{height:100%;width:0%;background:#4caf50}
+  .row{display:flex;gap:.5em;flex-wrap:wrap}.row button{flex:1}
+  @media (max-width:480px){body{font-size:17px;padding-left:.8em;padding-right:.8em}h1{font-size:1.4em}}
+</style>
+</head>
+<body>
+<h1>PQSB Litecoin Wallet</h1>
+<p><small>iOS-ready web app &middot; add to Home Screen from Safari to install as a PWA. Solving runs on your own wallet server, not on the phone.</small></p>
+<div class="warn"><strong>Experimental, unaudited — quantum-resistant, PQSB level 80, not uncrackable and not quantum-proof.</strong> PQSB is research software —
+do not trust it with coins you cannot afford to lose. Every send is a level-80
+PQSB spend (~7&ndash;13 min to solve). The spend uses ECDSA verification as its puzzle-checking
+(introspection) mechanism — it is not ECDSA-free. Vaults are one-use: a spent vault is retired
+forever. <strong>Loss of your encrypted vault backup = funds locked forever.</strong>
+There is no seed phrase and no password recovery.</div>
+<p id="demoBanner" class="demo" hidden>DEMO MODE — fake txids, nothing is really sent.</p>
+<p id="status">Loading…</p>
+<p id="serverInfo"><small>Server: this page</small></p>
+
+<div class="card"><h2>Balance</h2><p id="balance">—</p>
+<button id="refresh">Refresh balance</button></div>
+
+<div class="card"><h2>Receive</h2>
+<p>Funds arrive directly to a fresh PQSB vault address (<code>ltc1q…</code>).
+A new vault is generated per receipt; a spent vault is never shown again.</p>
+<button id="receive">Generate receive address</button>
+<p id="receiveOut" class="addr"></p>
+<div class="row"><button id="copyReceive" class="secondary" hidden>Copy address</button></div></div>
+
+<div class="card"><h2>Send (level-80 PQSB spend)</h2>
+<label>Vault ID <input id="vaultId" placeholder="vault id from balance" autocomplete="off"></label>
+<label>Destination address <input id="dest" placeholder="ltc1q… / L…" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+<label>Amount (litoshis) <input id="amount" type="number" inputmode="numeric" placeholder="9998000"></label>
+<p>Fee: 2,000 litoshis (proven runs). Expected solve: ~7–13 minutes. Change goes
+to a fresh vault, never back to the spent vault.</p>
+<button id="send">Send via PQSB</button>
+<button id="cancelSend" class="secondary" hidden>Cancel before broadcast</button>
+<div id="progressWrap"><div id="progressBar"></div></div>
+<p id="sendOut"></p></div>
+
+<div class="card"><h2>History</h2>
+<p>Look up any address on <a href="https://litecoinspace.org" target="_blank" rel="noreferrer">litecoinspace.org</a>.
+Proven mainnet proof: spend <code>9c0df888…f76c</code> (block 3224872).</p>
+<label>Address <input id="histAddr" placeholder="ltc1q…" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+<button id="history">Look up</button><pre id="log"></pre></div>
+
+<script src="app.js"></script>
+</body>
+</html>
