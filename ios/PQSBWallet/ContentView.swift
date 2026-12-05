@@ -297,7 +297,7 @@ struct SendView: View {
                     .font(.callout)
                     .foregroundColor(.secondary)
             }
-            if ProcessInfo.processInfo.isLowPowerMode {
+            if ProcessInfo.processInfo.isLowPowerModeEnabled {
                 Text("Low Power Mode is on. Solving is CPU-heavy and will be slower and may be paused by the system. Turn it off and plug the phone in before sending.")
                     .foregroundColor(.orange)
                     .font(.callout)
