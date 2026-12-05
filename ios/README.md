@@ -23,7 +23,26 @@ a WKWebView client to the Python wallet server on a PC; that client
 | PQSB puzzle solving (~4B tries average) | On the phone, vendored C solver (`PQSBCore/solver/search.cu`, ARM-SHA CPU build) |
 | Vault secrets at rest | On the phone, AES-GCM encrypted (CryptoKit), key from PBKDF2-HMAC-SHA256, 600,000 iterations; optional Face ID unlock via the Keychain |
 | Balance / history | Public Litecoin explorer API only: litecoinspace.org |
-| Broadcast | Public API only: XChain encoder (`encoder.xchain.io`), the route that proved reliable for the mainnet and testnet PQSB spends |
+| Broadcast | Public API only: XChain encoder (`encoder.xchain.io`), the route that proved reliable for the mainnet and testnet PQSB spends; litecoinspace push as fallback |
+
+## Broadcast bug fixed (2026-12-05)
+
+The first all-local build signed a spend on Ash's real iPhone but failed
+to broadcast it: the encoder answered "Missing required parameter:
+tx_hex". Cause: `ExplorerAPI.broadcast` sent the JSON-RPC params as a
+positional array (`"params": [rawHex]`); the encoder requires the named
+object form `"params": {"tx_hex": "<raw hex>"}` — the exact call the
+PC/web wallet and the proven mainnet/testnet runs use. A second latent
+bug was fixed at the same time: the response decoder expected `result`
+to be a bare string, but the encoder returns `result` as
+`{"txid": "..."}` (and the mainnet run log recorded a bare top-level
+`{"txid": "..."}`), so a successful broadcast would have failed to
+decode. Broadcast now tries XChain first, then litecoinspace push, and
+surfaces both failures honestly. `ios/tests/test_broadcast_request.py`
+checks the exact request body and all response shapes without
+broadcasting anything. Ash's vault from the failed send was still
+funded — nothing was broadcast, and the fix is for him to retry in the
+app.
 
 No private wallet server, no account, no custodial backend. The phone talks
 to the public internet only for explorer reads and broadcast — the same two
