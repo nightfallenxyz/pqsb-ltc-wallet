@@ -73,3 +73,91 @@ machine results: `tests/testnet_results.json`.
 Level-80 solves on this sandbox CPU varied widely: 358 s, 687 s, 806 s.
 Mean is ~7 min, but a single send can take 13+ min. The UI must show
 progress and never promise ~7 min as a bound.
+
+## iOS all-local rework — C core host verification (2026-12-05)
+
+Location: `ios/PQSBCore/` (C core + vendored solver) and `ios/PQSBWallet/`
+(native SwiftUI app, no server). Swift was NOT compiled here (no
+swiftc/clang on the host); the GitHub Actions build is the verification
+step for the Swift/Xcode side.
+
+Test vector: `/tmp/pqsb_vector.json` — deterministic level-80 test lock
+from `PinLock.level(80, test=True)` (limits all 59, n=79, h=9, k=4,
+script 1,985 bytes, testnet address
+`tltc1qu03p65lw3m0yqtxpgsvqmzeqqt62ya076j8gjk34j8ur5dpgpj5sjjz0qq`).
+Solution `[(25,1),(73,-1),(45,-1),(21,-1),(70,-1),(39,-1),(63,-1),(18,-1),(56,1)]`
+found by Python in 125 tries, locktime 500000124, sequence 2147483649.
+Quirk: the vector's solution/witness/txid/job were generated with amount
+**50,000** (Python `try_tx(50000)` returns exactly the stored solution;
+`try_tx(47000)` returns None); the `tx_hex` output of 45,000 is a dummy
+carrier. The vector's `"txid"` is the **unsigned** tx's txid
+(`8b8b18e660ca5adcaf50e448653c54ad8544a2a72d742e2e99e3bdb2908192f2`); the
+spend's wtxid is `0694b795d585948467bee6a426b3f5b7ff8e0df5524dba33a71fb660d9e1d59c`.
+
+### test_lock.c — ALL PASS (host, g++ -O2, 4 cores, SHA-NI)
+- Script bytes match Python; P2WSH address matches; script_of_address
+  round-trips.
+- try_tx finds the known solution (9/9 pairs); witness 51/51 bytes match
+  Python exactly; C model accepts the witness ("accepted"); relay rules hold.
+- Unsigned txid matches; spend wtxid matches; job bytes (10,350) + SHA-256
+  match Python (`41a1a2a6836739ec17b3fae20974481c1767dfe401b6ad06e6989a2db4a04854`).
+- All 10 BIP143 digests verified individually against Python (dig[0] =
+  `dbfa8a54a53bbf4b92def187b72adf22ba03c4d0e6facbbd3df30a643900112a`, etc.).
+- The C-generated job feeds the proven `search_shani_cpu` binary, which
+  finds `HIT b=500000124`, searched 1.0M at 0.51 M/s, DONE in 2.07 s.
+
+### test_solver.cpp (in-process wrapper) — ALL PASS
+- Job validates; full run HIT b=500000124 in 2.82 s (1,048,576 tries).
+- Chunk1 with `--limit 1000000` finds the HIT; chunk2 resuming with
+  `--from 1000000` finds a **second** HIT at 501000285 — the puzzle can
+  have several valid locktimes, so resume-past-a-hit finds another one;
+  this is correct behavior, not a bug.
+
+### test_wallet.c (Swift-facing API + solver) — ALL PASS
+- Lock address from secret blob matches the vector; fresh lock generates
+  (example fresh testnet vault
+  `tltc1qpdlxuvtvf9krcagwsrydm7rnyvvmndnwym9kfjvul8k5wq5qrekquvl4tc`)
+  and round-trips from its secret.
+- Job builds (10,350 bytes) and validates; solver finds locktime 500000124;
+  sign_spend succeeds (model-checked), raw tx 3,997 bytes, wtxid matches
+  Python; wrong locktime 500000125 refuses to sign (returns -2).
+
+### Bugs found and fixed by this verification
+- `(N+1)/2` constant had a garbled low limb `0xDFFD5E8CD0364141`; correct
+  limbs (little-endian) are `0xDFE92F46681B20A1, 0x5D576E7357A4501D,
+  0xFFFFFFFFFFFFFFFF, 0x7FFFFFFFFFFFFFFF`. The `(N-1)/2` halves in
+  `pqsb_lock.c` and `pqsb_u256.c` end in `…B20A0`, not `…B20A1`.
+  `PQSB_N` limbs verified correct.
+- RIPEMD-160 `R2` (r') table had only 79 entries — the missing value 14
+  belongs at index 75 (row 4:
+  `12,15,10,4,1,5,8,7,6,2,13,14,0,3,9,11`), not at the end; verified
+  against Pieter Wuille's secp256k1 `tools/ripemd160.py`. After the fix,
+  RIPEMD-160 matches Python `hashlib` for all 131 tested input lengths
+  (0–130) and the standard vectors (empty
+  `9c1185a5c5e9fc54612808977ee8f548b2258d31`, "abc"
+  `8eb208f7e05d987a9b044a8e98c6b087f15a0bfc`). The earlier session's
+  RIPEMD-160("abc") "verification" of `91143734…` was wrong.
+- `u256_sub` was not alias-safe (first loop overwrote `b` before the
+  redo loop read it, so `P-2` computed as `2`); fixed to a single
+  alias-safe implementation. RFC 6979 second round used the stale `v`
+  in the message; fixed. After fixes: 1G =
+  `0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798`,
+  2G = `02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5`
+  (matches Python), sign(1, 12345) DER byte-identical to Python, verify
+  = 1, parse_der = 1, lift_x of G's x = 1, on-curve = 1.
+- `pqsb_witness` wrote items into `uint8_t items[64][128]` and overflowed
+  on the 1,985-byte script item (buffer-overflow abort in the test run);
+  rewritten to write straight into the output buffer.
+- `pqsb_tx_serialize` witness handling fixed (non-witness only; witness
+  serialization is `pqsb_tx_serialize_wit`); dead `assign_rec` removed;
+  `position_candidates` `nd` when d==0; arrangements memo moved from
+  stack to heap (4096 entries, `calloc`); digest-block midstate/comp
+  are little-endian (`<8I`); `_compress` uses the no-feed-forward
+  variant; OP_ROLL in the model does an element-wise shift of both stack
+  buffers and lengths.
+
+### iPhone solve-time estimate (NOT measured)
+Desktop CPU took 358–806 s for a level-80 spend. An iPhone (6 cores,
+NEON + ARM SHA) is estimated at 8–20M tries/s, so ~6.4B tries is roughly
+5–13 min best case, 20–40 min if throttled/backgrounded. No on-device
+measurement exists yet; the UI shows progress and never promises ~7 min.

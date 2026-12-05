@@ -1,34 +1,90 @@
-# PQSB Litecoin Wallet — iOS
+# PQSB Litecoin Wallet — iOS (all local)
 
 **Quantum-resistant, PQSB level 80 — not uncrackable, not quantum-proof, not ECDSA-free.**
 Experimental, unaudited — do not trust it with coins you cannot afford to lose.
-Loss of your encrypted vault backup = funds locked forever. There is no seed
+Loss of your password locks your funds forever. There is no seed
 phrase and no password recovery.
 
 The PQSB spend uses ECDSA verification as its puzzle-checking (introspection)
 mechanism — it is not ECDSA-free. Every send is a level-80 PQSB spend, solved
-on your own wallet server (~7–13 min, 1,060–1,103 vB, fee 2,000 litoshis,
-one-use vaults). No mainnet transaction, no real LTC — regtest/testnet only
-unless Ash separately approves mainnet.
+on this phone (1,060–1,103 vB, fee 2,000 litoshis, one-use vaults). No mainnet
+transaction, no real LTC — regtest/testnet only unless Ash separately approves
+mainnet.
+
+## All local — no server
+
+This version of the iOS app has **no server dependence**. The old version was
+a WKWebView client to the Python wallet server on a PC; that client
+(`WalletWebView.swift`, `ServerSettings.swift`) is deleted. What runs where:
+
+| Job | Where it runs |
+|---|---|
+| Vault generation (fresh level-80 lock per receipt) | On the phone, C core (`PQSBCore/pqsb_lock.c`) |
+| PQSB puzzle solving (~4B tries average) | On the phone, vendored C solver (`PQSBCore/solver/search.cu`, ARM-SHA CPU build) |
+| Vault secrets at rest | On the phone, AES-GCM encrypted (CryptoKit), key from PBKDF2-HMAC-SHA256, 600,000 iterations; optional Face ID unlock via the Keychain |
+| Balance / history | Public Litecoin explorer API only: litecoinspace.org |
+| Broadcast | Public API only: XChain encoder (`encoder.xchain.io`), the route that proved reliable for the mainnet and testnet PQSB spends |
+
+No private wallet server, no account, no custodial backend. The phone talks
+to the public internet only for explorer reads and broadcast — the same two
+public APIs the proven mainnet/testnet runs used.
+
+## Architecture: why CPU ARM-SHA, not Metal
+
+The proven solver is `solver/search.cu` (C/CPU) plus `qsb2/solver.py`. Two
+options were considered:
+
+1. **Compile the existing C solver as a native iOS library (chosen).** The
+   host build (`QSB_HOST_BUILD`) already compiles the same code for a CPU:
+   device memory is host memory, a kernel launch is a loop over the same
+   kernel on a few threads. The ARM-SHA variant (`search_armsha_cpu`)
+   already compiles for aarch64. `PQSBCore/pqsb_solver.cpp` renames the
+   solver's `main()` to `pqsb_solver_main()`, includes `search.cu`, and
+   runs it in-process on a background thread, redirecting its stdout/stderr
+   to files in the app sandbox and parsing its `HIT`/`DONE` lines.
+2. **Port the search to Swift / Metal (not chosen).** The Metal path
+   (`search.metal`) is Mac Apple-Silicon only per the solver README, its
+   host runtime is macOS-specific, and iOS background GPU limits make it
+   riskier. Every iPhone that runs iOS 16 (A11+) has ARMv8 SHA2
+   instructions, so the ARM-SHA CPU build is the right call. The wrapper
+   enables `QSB_ARM_SHA` only when the compiler reports
+   `__ARM_FEATURE_CRYPTO`; otherwise it falls back to the plain CPU build.
+
+Solve-time expectations (estimate, not a promise): desktop CPU took
+358–806 s for a level-80 spend. An iPhone (6 cores, NEON + ARM SHA) is
+estimated at 8–20M tries/s, so ~6.4B tries is roughly 5–13 minutes in the
+best case, and 20–40 minutes if it throttles or the app is backgrounded.
+The UI shows tries searched and elapsed time, never a countdown to a
+promised finish. Solving is CPU-heavy: the phone gets warm and the battery
+drains — keep it plugged in. The solver runs in bounded chunks (16M tries
+per call) so the user can cancel between chunks; cancelling before
+broadcast loses nothing. A killed app can resume a solve from the searched
+offset (the job file and offset are persisted).
 
 ## Honest limits first
 
 - **There is no Xcode / macOS / Apple Developer account in the sandbox where
   this was built, so this iOS app was NOT compiled, signed, or run on a real
-  iPhone here.** The Xcode project files were checked for completeness and
-  parseability here (see "What was verified here"), but a real build has only
-  ever happened on a Mac / GitHub macOS runner — see below.
-- **The iPhone does not solve PQSB puzzles itself.** The solver is Python/C
-  desktop code and a level-80 solve is ~6–7 billion tries. The iOS app is a
-  client to a wallet server the user runs themselves (their PC, or a server
-  on their own LAN / VPN). If the phone cannot reach that server, the wallet
-  does nothing. Do not claim on-device solving.
+  iPhone here.** The C core and the solver wrapper were verified on the
+  Linux host (see "What was verified here"). The Swift code was written
+  carefully but not compiled here — no swiftc/clang on the host. The
+  GitHub Actions build is the verification step for the iOS project.
 - **An unsigned IPA cannot be installed directly on a stock iPhone.** It
   needs re-signing / sideloading — see "Installing the unsigned IPA" below.
+- **The vendored solver calls `exit()` on a malformed job file** (its
+  `die()`/`check()`). That would terminate the app. The app validates every
+  job with `pqsb_job_validate()` before running it and only ever passes
+  jobs built by its own C core — never feed it an untrusted job file.
+- **No background solving guarantee.** iOS can suspend the app; the solve
+  resumes in the foreground from the persisted offset. A
+  `BGProcessingTask` for background solving is a known next step, not yet
+  implemented.
 
 ## Option 1 — Use it today: PWA (Add to Home Screen)
 
-This works right now, no Xcode, no build, no Apple account.
+The PC/web wallet still works as before; this is the same `web/` UI, made
+mobile-ready. It still needs the PC server — the PWA is unchanged by the
+all-local native rework.
 
 1. On your PC, start the wallet server (from `wallet/`):
    ```
@@ -48,31 +104,28 @@ This works right now, no Xcode, no build, no Apple account.
    per receipt), Send (level-80 solve, ~7–13 min, progress bar, cancel
    before broadcast), History.
 
-The PWA is the same `web/` UI, made mobile-ready: `viewport-fit=cover`,
-`apple-mobile-web-app-capable`, theme colour, `manifest.webmanifest`,
-`icons/apple-touch-icon.png` (180px) + 192/512px PWA icons, safe-area
-insets, large touch targets, copy-address and cancel-send buttons.
+## Option 2 — Native iOS app (all local)
 
-## Option 2 — Native iOS app (SwiftUI + WKWebView)
-
-`ios/PQSBWallet.xcodeproj` — SwiftUI shell around the same web UI in a
-WKWebView, so balance / receive / send / history are the existing web
-screens, not a second implementation. Native parts:
+`ios/PQSBWallet.xcodeproj` — native SwiftUI app. No web view, no server URL.
 
 - `PQSBWalletApp.swift` — app entry point.
-- `ContentView.swift` — web view + loading / error / offline states,
-  Settings sheet.
-- `WalletWebView.swift` — WKWebView wrapper (JavaScript on, for `app.js`
-  solve-progress polling).
-- `ServerSettings.swift` — server URL stored in UserDefaults, default
-  `http://127.0.0.1:8765/`, editable. Warns if the URL is not a local
-  address. On a real iPhone, set your PC's LAN address
-  (e.g. `http://192.168.1.20:8765/`).
-- `Info.plist` — `NSLocalNetworkUsageDescription`, App Transport Security
-  `NSAllowsLocalNetworking` (so plain-http to a LAN server is allowed;
-  the server is yours, on your network — never point it at a public /
-  untrusted server), iOS 16+ deployment target, bundle id
-  `com.pqsb.litecoin.wallet` (change this to your own id before signing).
+- `ContentView.swift` — lock screen, Balance / Receive / Send / History /
+  About tabs, send flow with solve progress.
+- `Models.swift` — vault / history / network models, LTC formatting.
+- `WalletCore.swift` — PBKDF2 + AES-GCM vault store, Keychain/Face ID
+  unlock, thin wrappers over the C core.
+- `ExplorerAPI.swift` — litecoinspace.org + XChain encoder only.
+- `SolveEngine.swift` — chunked in-process solve with progress/cancel.
+- `PQSBCore/` — the C core: `pqsb_hash.c` (SHA-256, RIPEMD-160, HMAC,
+  PBKDF2), `pqsb_u256.c` (256-bit arithmetic + secp256k1), `pqsb_lock.c`
+  (lock generation, script, BIP 143, predicate, try/assign, witness, job,
+  model), `pqsb_wallet.c` (thin API for Swift), `pqsb_solver.cpp`
+  (in-process solver wrapper), `solver/` (vendored `search.cu` +
+  headers, unmodified except as noted in `PQSBCore/README.md`).
+- `Info.plist` — iOS 16+ deployment target, bundle id
+  `com.pqsb.litecoin.wallet` (change this to your own id before signing),
+  Face ID usage description. No local-networking exception any more: the
+  app only talks to public https APIs.
 
 ### Build it in Xcode on a Mac
 
@@ -86,8 +139,9 @@ screens, not a second implementation. Native parts:
    longer-lived signing.
 5. Product → Run (⌘R). On first run, trust the developer certificate on
    the iPhone: Settings → General → VPN & Device Management → trust it.
-6. In the app, open Settings and set the Server URL to your PC's LAN
-   address. Start the wallet server on the PC first (see Option 1, step 1).
+6. In the app, create a wallet with a password (testnet is the default).
+   Receive into a fresh vault, then send. The first send solves on the
+   phone — keep it plugged in.
 
 ## Option 3 — Unsigned IPA from GitHub Actions (no Mac needed to build)
 
@@ -108,6 +162,9 @@ What the workflow does (macOS runner, Xcode):
 3. Packages the `.app` from the archive as `Payload/PQSBWallet.app`,
    zips it as `PQSBWallet-unsigned.ipa`, and uploads it as the
    `PQSBWallet-unsigned-ipa` workflow artifact (30-day retention).
+
+The workflow needed no changes for the all-local rework: it builds the
+Xcode project as-is, and the C/C++/Swift files are part of the project.
 
 ### Push, trigger, download — exact steps
 
@@ -148,43 +205,56 @@ separate, Apple-controlled step.
 
 ## What was verified here (and what was not)
 
-Verified in this sandbox:
-- Web UI served in demo mode: `/` loads, `/api/status` returns
-  `{"engine": "mock-demo", "level": 80, ...}`, `/manifest.webmanifest`
-  and `/icons/apple-touch-icon.png` serve correctly, and the HTML
-  contains the iOS meta tags (`viewport-fit=cover`,
-  `apple-mobile-web-app-capable`, manifest + apple-touch-icon links),
-  safe-area CSS, and 48px touch targets.
-- Xcode project files are present and parseable: `project.pbxproj`
-  (balanced braces, scheme `PQSBWallet`, bundle id
-  `com.pqsb.litecoin.wallet`, iOS 16 deployment target, all 4 Swift
-  files + assets + launch screen referenced), `Info.plist` (valid plist,
-  ATS local-networking + local-network usage description), Swift files
-  (brace balance / structure checked, not compiled).
-- GitHub workflow YAML parses (yaml.safe_load) and its steps were
-  checked against the project layout (project path, scheme name,
-  bundle id, archive → Payload → zip → upload-artifact).
+Verified on the Linux host (see `../TEST_RESULTS.md` for the full log):
+- **C lock core** (`PQSBCore/tests/test_lock.c`) against a deterministic
+  level-80 test lock from the Python port (`/tmp/pqsb_vector.json`):
+  script bytes, P2WSH address, `script_of_address` round-trip, `try_tx`
+  finds the known solution (9/9 pairs), witness bytes match Python
+  exactly (51/51), C model accepts the witness, relay rules hold,
+  unsigned txid and spend wtxid match Python, job bytes and job SHA-256
+  match Python. **All pass.**
+- **Solver wrapper** (`PQSBCore/tests/test_solver.cpp`): the vendored CPU
+  solver run in-process on a C-built job finds `HIT b=500000124` (the
+  known solution locktime); chunked `--limit`/`--from` resume works in
+  the same process. **All pass.**
+- **Wallet API** (`PQSBCore/tests/test_wallet.c`): fresh lock generation,
+  address round-trip from the secret blob, job build + validate, solve,
+  model-checked sign, spend wtxid matches Python exactly; a wrong
+  locktime refuses to sign. **All pass.**
+- Two real bugs found and fixed by this verification: a garbled `(N+1)/2`
+  constant and a RIPEMD-160 table missing its last entry (`R2[79]`
+  should be 14 at index 75, not appended at the end). The earlier
+  session's RIPEMD-160("abc") "verification" was wrong — the true test
+  vector is `8eb208f7e05d987a9b044a8e98c6b087f15a0bfc`.
+- The C job bytes feed the proven `search_shani_cpu` binary, which finds
+  the hit in ~2 s on the host.
+- Xcode project files are present and parseable; GitHub workflow YAML
+  parses and its steps were checked against the project layout.
 
 NOT verified here (cannot be, in this sandbox):
+- No Swift compilation — no swiftc/clang on the host. The Swift files
+  were written carefully, but the first real compile is the GitHub
+  Actions build (or Xcode on a Mac). If that build fails, the log will
+  say exactly where.
 - No iOS build or run — no Xcode, no macOS, no iPhone, no Apple
-  Developer account here. The first real `xcodebuild` run is on a Mac
-  or the GitHub macOS runner.
-- No real GitHub Actions run — the workflow has never executed on a
-  runner. What could fail there: the Xcode version on the runner
-  (`macos-15` image), the scheme name (`PQSBWallet`), the bundle id,
-  or a Swift / storyboard issue the parse checks here cannot catch.
+  Developer account here. No on-device solve-time measurement: the
+  5–13 / 20–40 minute iPhone estimate is an estimate from desktop CPU
+  rates and the ARM-SHA instruction set, not a measurement.
 - No App Store / TestFlight submission, and no sideload install test.
-- No on-device test of the PWA on a real iPhone (Safari "Add to Home
-  Screen" flow, WKWebView local-network prompt, or the solve-progress
-  polling over a real LAN).
+- No on-device test of the PWA on a real iPhone.
 
 ## Remaining limitations
 
-- Solve times vary: 358–806 s in the tested runs. The UI shows progress
-  and never promises ~7 min as a bound.
-- Vault store is PBKDF2 + HMAC stream cipher, **not AES-GCM** — flagged
-  for replacement before any production / real-funds use.
+- Solve times vary: 358–806 s in the tested desktop runs; iPhone times
+  are estimated, not measured. The UI shows progress and never promises
+  ~7 min as a bound.
+- Vault store is now PBKDF2 + **AES-GCM** (CryptoKit) — the earlier
+  PBKDF2 + HMAC stream cipher flag is resolved for the iOS app. The
+  PC/web wallet still uses the old store; that flag still applies there.
 - No multi-vault sends, no fee-bumping, no audit, no standalone Litecoin
   consensus verifier (inherited from the port).
 - Direct-to-vault receive only; inscription (commit/reveal) receive path
   is still an open question.
+- No background-solving guarantee (see "Honest limits first").
+- No password change / vault export yet. Back up the wallet store file
+  and the password separately; losing either locks the funds.

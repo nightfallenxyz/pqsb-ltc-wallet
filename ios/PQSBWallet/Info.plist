@@ -20,13 +20,8 @@
 	<string>1</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
-	<key>NSLocalNetworkUsageDescription</key>
-	<string>PQSB Wallet connects to the wallet server you run yourself on your own local network, so it can show your balance and send level-80 PQSB spends. It never contacts any other server for wallet data.</string>
-	<key>NSAppTransportSecurity</key>
-	<dict>
-		<key>NSAllowsLocalNetworking</key>
-		<true/>
-	</dict>
+	<key>NSFaceIDUsageDescription</key>
+	<string>PQSB Wallet can use Face ID to unlock the wallet on this phone, instead of typing your password each time.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

@@ -98,3 +98,18 @@ Rules:
 - Open question for Ash: should the wallet also support an inscription
   (commit/reveal) receive path like the zk_shark original, or stay
   direct-to-vault only? Default: direct-to-vault only (the proof is the spend).
+
+## iOS — all-local rework (2026-12-05)
+- Native SwiftUI app, no server: `ios/PQSBWallet/` (Models, WalletCore,
+  ExplorerAPI, SolveEngine, ContentView) + C core `ios/PQSBCore/` (hash,
+  u256/secp256k1, lock, wallet API, in-process solver wrapper over the
+  vendored `solver/search.cu`, ARM-SHA CPU build).
+- Vault store on iOS is PBKDF2-HMAC-SHA256 (600,000 iterations) +
+  AES-GCM (CryptoKit), store-level salt so Face ID unlock works via a
+  Keychain-held derived key; password is the fallback and is never stored.
+- Network on iOS is only public explorer APIs (litecoinspace.org,
+  XChain encoder for broadcast). PWA/web + PC versions are unchanged.
+- C core host-verified (see TEST_RESULTS.md); Swift not compiled in the
+  sandbox — GitHub Actions build is the verification step.
+- Known next steps: BGProcessingTask for background solving; password
+  change / vault export; on-device solve-time measurement.

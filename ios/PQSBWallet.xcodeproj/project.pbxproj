@@ -9,8 +9,15 @@
 /* Begin PBXBuildFile section */
 		A1B2C3D4E5F60001 /* PQSBWalletApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60011 /* PQSBWalletApp.swift */; };
 		A1B2C3D4E5F60002 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60012 /* ContentView.swift */; };
-		A1B2C3D4E5F60003 /* WalletWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60013 /* WalletWebView.swift */; };
-		A1B2C3D4E5F60004 /* ServerSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60014 /* ServerSettings.swift */; };
+		B2C3D4E5F6A70001 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2C3D4E5F6A70011 /* Models.swift */; };
+		B2C3D4E5F6A70002 /* WalletCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2C3D4E5F6A70012 /* WalletCore.swift */; };
+		B2C3D4E5F6A70003 /* ExplorerAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2C3D4E5F6A70013 /* ExplorerAPI.swift */; };
+		B2C3D4E5F6A70004 /* SolveEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2C3D4E5F6A70014 /* SolveEngine.swift */; };
+		B2C3D4E5F6A70005 /* pqsb_hash.c in Sources */ = {isa = PBXBuildFile; fileRef = B2C3D4E5F6A70021 /* pqsb_hash.c */; };
+		B2C3D4E5F6A70006 /* pqsb_u256.c in Sources */ = {isa = PBXBuildFile; fileRef = B2C3D4E5F6A70022 /* pqsb_u256.c */; };
+		B2C3D4E5F6A70007 /* pqsb_lock.c in Sources */ = {isa = PBXBuildFile; fileRef = B2C3D4E5F6A70023 /* pqsb_lock.c */; };
+		B2C3D4E5F6A70008 /* pqsb_wallet.c in Sources */ = {isa = PBXBuildFile; fileRef = B2C3D4E5F6A70024 /* pqsb_wallet.c */; };
+		B2C3D4E5F6A70009 /* pqsb_solver.cpp in Sources */ = {isa = PBXBuildFile; fileRef = B2C3D4E5F6A70025 /* pqsb_solver.cpp */; };
 		A1B2C3D4E5F60005 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60015 /* Assets.xcassets */; };
 		A1B2C3D4E5F60006 /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60016 /* LaunchScreen.storyboard */; };
 /* End PBXBuildFile section */
@@ -20,8 +27,21 @@
 		A1B2C3D4E5F6000B /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A1B2C3D4E5F60011 /* PQSBWalletApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PQSBWalletApp.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F60012 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
-		A1B2C3D4E5F60013 /* WalletWebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WalletWebView.swift; sourceTree = "<group>"; };
-		A1B2C3D4E5F60014 /* ServerSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerSettings.swift; sourceTree = "<group>"; };
+		B2C3D4E5F6A70011 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
+		B2C3D4E5F6A70012 /* WalletCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WalletCore.swift; sourceTree = "<group>"; };
+		B2C3D4E5F6A70013 /* ExplorerAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExplorerAPI.swift; sourceTree = "<group>"; };
+		B2C3D4E5F6A70014 /* SolveEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SolveEngine.swift; sourceTree = "<group>"; };
+		B2C3D4E5F6A70015 /* PQSBWallet-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "PQSBWallet-Bridging-Header.h"; sourceTree = "<group>"; };
+		B2C3D4E5F6A70021 /* pqsb_hash.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = pqsb_hash.c; sourceTree = "<group>"; };
+		B2C3D4E5F6A70022 /* pqsb_u256.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = pqsb_u256.c; sourceTree = "<group>"; };
+		B2C3D4E5F6A70023 /* pqsb_lock.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = pqsb_lock.c; sourceTree = "<group>"; };
+		B2C3D4E5F6A70024 /* pqsb_wallet.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = pqsb_wallet.c; sourceTree = "<group>"; };
+		B2C3D4E5F6A70025 /* pqsb_solver.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = pqsb_solver.cpp; sourceTree = "<group>"; };
+		B2C3D4E5F6A70026 /* pqsb_hash.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = pqsb_hash.h; sourceTree = "<group>"; };
+		B2C3D4E5F6A70027 /* pqsb_u256.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = pqsb_u256.h; sourceTree = "<group>"; };
+		B2C3D4E5F6A70028 /* pqsb_lock.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = pqsb_lock.h; sourceTree = "<group>"; };
+		B2C3D4E5F6A70029 /* pqsb_wallet.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = pqsb_wallet.h; sourceTree = "<group>"; };
+		B2C3D4E5F6A7002A /* pqsb_solver.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = pqsb_solver.h; sourceTree = "<group>"; };
 		A1B2C3D4E5F60015 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A1B2C3D4E5F60016 /* LaunchScreen.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; path = LaunchScreen.storyboard; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -42,13 +62,33 @@
 			children = (
 				A1B2C3D4E5F60011 /* PQSBWalletApp.swift */,
 				A1B2C3D4E5F60012 /* ContentView.swift */,
-				A1B2C3D4E5F60013 /* WalletWebView.swift */,
-				A1B2C3D4E5F60014 /* ServerSettings.swift */,
+				B2C3D4E5F6A70011 /* Models.swift */,
+				B2C3D4E5F6A70012 /* WalletCore.swift */,
+				B2C3D4E5F6A70013 /* ExplorerAPI.swift */,
+				B2C3D4E5F6A70014 /* SolveEngine.swift */,
+				B2C3D4E5F6A70015 /* PQSBWallet-Bridging-Header.h */,
 				A1B2C3D4E5F60015 /* Assets.xcassets */,
 				A1B2C3D4E5F60016 /* LaunchScreen.storyboard */,
 				A1B2C3D4E5F6000B /* Info.plist */,
 			);
 			path = PQSBWallet;
+			sourceTree = "<group>";
+		};
+		B2C3D4E5F6A70030 /* PQSBCore */ = {
+			isa = PBXGroup;
+			children = (
+				B2C3D4E5F6A70021 /* pqsb_hash.c */,
+				B2C3D4E5F6A70026 /* pqsb_hash.h */,
+				B2C3D4E5F6A70022 /* pqsb_u256.c */,
+				B2C3D4E5F6A70027 /* pqsb_u256.h */,
+				B2C3D4E5F6A70023 /* pqsb_lock.c */,
+				B2C3D4E5F6A70028 /* pqsb_lock.h */,
+				B2C3D4E5F6A70024 /* pqsb_wallet.c */,
+				B2C3D4E5F6A70029 /* pqsb_wallet.h */,
+				B2C3D4E5F6A70025 /* pqsb_solver.cpp */,
+				B2C3D4E5F6A7002A /* pqsb_solver.h */,
+			);
+			path = PQSBCore;
 			sourceTree = "<group>";
 		};
 		A1B2C3D4E5F60031 /* Products */ = {
@@ -63,6 +103,7 @@
 			isa = PBXGroup;
 			children = (
 				A1B2C3D4E5F60030 /* PQSBWallet */,
+				B2C3D4E5F6A70030 /* PQSBCore */,
 				A1B2C3D4E5F60031 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -139,8 +180,15 @@
 			files = (
 				A1B2C3D4E5F60001 /* PQSBWalletApp.swift in Sources */,
 				A1B2C3D4E5F60002 /* ContentView.swift in Sources */,
-				A1B2C3D4E5F60003 /* WalletWebView.swift in Sources */,
-				A1B2C3D4E5F60004 /* ServerSettings.swift in Sources */,
+				B2C3D4E5F6A70001 /* Models.swift in Sources */,
+				B2C3D4E5F6A70002 /* WalletCore.swift in Sources */,
+				B2C3D4E5F6A70003 /* ExplorerAPI.swift in Sources */,
+				B2C3D4E5F6A70004 /* SolveEngine.swift in Sources */,
+				B2C3D4E5F6A70005 /* pqsb_hash.c in Sources */,
+				B2C3D4E5F6A70006 /* pqsb_u256.c in Sources */,
+				B2C3D4E5F6A70007 /* pqsb_lock.c in Sources */,
+				B2C3D4E5F6A70008 /* pqsb_wallet.c in Sources */,
+				B2C3D4E5F6A70009 /* pqsb_solver.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -153,11 +201,13 @@
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++17";
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = "$(SRCROOT)/PQSBCore";
 				INFOPLIST_FILE = PQSBWallet/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				SDKROOT = iphoneos;
@@ -170,6 +220,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.pqsb.litecoin.wallet;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMBED_LIBRARIES_WITH_INSTALL = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "PQSBWallet/PQSBWallet-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
 			};
@@ -181,11 +232,13 @@
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++17";
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = "$(SRCROOT)/PQSBCore";
 				INFOPLIST_FILE = PQSBWallet/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				SDKROOT = iphoneos;
@@ -198,6 +251,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.pqsb.litecoin.wallet;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMBED_LIBRARIES_WITH_INSTALL = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "PQSBWallet/PQSBWallet-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
 			};

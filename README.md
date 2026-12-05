@@ -175,12 +175,19 @@ PQSB_WALLET_DEMO=1 python3 web/server.py
 See `ios/README.md`. Two ways in: (1) PWA — the web UI above is now
 mobile-ready (safe-area, 48px targets, manifest + apple-touch-icon), so
 open the server in Safari on the iPhone and Share → Add to Home Screen.
-(2) Native SwiftUI + WKWebView Xcode project in `ios/`, a client to your
-own server — the phone does not solve PQSB puzzles itself. An unsigned
-IPA can be built on GitHub Actions via `.github/workflows/build-unsigned-ipa.yml`
-(this folder is the repo root for that workflow); an unsigned IPA cannot
-be installed directly on a stock iPhone — it needs re-signing /
-sideloading (AltStore / SideStore, or a developer account).
+(2) **Native SwiftUI app, all local (2026-12-05 rework)** — no server:
+vault generation, PQSB solving (vendored ARM-SHA CPU solver compiled
+into the app) and the AES-GCM vault store all run on the phone; the only
+network use is public Litecoin explorer APIs (litecoinspace.org for
+balance/history, XChain encoder for broadcast). The old WKWebView client
+to the PC server is deleted. The C core in `ios/PQSBCore/` is host-verified
+against the Python port (see TEST_RESULTS.md, "iOS all-local rework"); the
+Swift code was not compiled in the sandbox — the GitHub Actions build is
+its verification step. An unsigned IPA can be built on GitHub Actions via
+`.github/workflows/build-unsigned-ipa.yml` (this folder is the repo root
+for that workflow); an unsigned IPA cannot be installed directly on a
+stock iPhone — it needs re-signing / sideloading (AltStore / SideStore,
+or a developer account).
 
 What works today: the UI loads, balance/history read from the
 litecoinspace API for addresses the user adds, the send form validates inputs
@@ -198,6 +205,10 @@ See TEST_RESULTS.md for what has actually been run.
   `testmempoolaccept` + regtest mining). The wallet inherits that gap.
 - Multi-vault sends, fee estimation under mempool pressure, and handling of
   funds arriving to a retired vault are designed but not implemented.
+- Vault store on PC/web is PBKDF2 + HMAC stream cipher, **not AES-GCM** —
+  flagged for replacement before any production / real-funds use. The
+  iOS app (all-local rework, 2026-12-05) already uses PBKDF2 + AES-GCM
+  (CryptoKit); the PC/web store flag still applies there.
 - No audit, no dependency pinning review, no hardened web deployment.
   Do not fund this wallet with amounts you cannot afford to lose until the
   regtest + testnet cycle (§8) has passed and Ash has reviewed the result.
