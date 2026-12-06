@@ -796,13 +796,13 @@ struct SendView: View {
                                 sequence: sequence, locktime: locktime)?.hexString
             }
             switch result {
-            case .failure(let message):
+            case .failure(let failure):
                 if let changeVault { model.discardUnfundedVault(changeVault.id) }
-                if message == "Solve cancelled." && sentResults.isEmpty {
+                if failure == .cancelled && sentResults.isEmpty {
                     phase = .form
                     model.lastError = "Send cancelled. Nothing was broadcast."
                 } else {
-                    failedMessage = "Vault \(index + 1) of \(plan.count) \(message == "Solve cancelled." ? "was cancelled" : "failed: \(message)")" +
+                    failedMessage = "Vault \(index + 1) of \(plan.count) \(failure == .cancelled ? "was cancelled" : "failed: \(failure.description)")" +
                         (sentResults.isEmpty ? "" : " The vaults before it already went out — see above.")
                     phase = .failed
                 }

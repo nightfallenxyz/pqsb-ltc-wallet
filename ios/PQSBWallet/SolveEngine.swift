@@ -22,6 +22,20 @@ import Foundation
 /// to a promised finish. Solving is CPU-heavy: the phone gets warm and
 /// the battery drains. Keep it plugged in, and do not start a send on
 /// Low Power Mode.
+/// Why a solve failed. `Result` needs an `Error` type — a bare
+/// `String` does not conform — so failures carry their message here.
+enum SolveFailure: Error, Equatable {
+    case message(String)
+    case cancelled
+
+    var description: String {
+        switch self {
+        case .message(let m): return m
+        case .cancelled: return "Solve cancelled."
+        }
+    }
+}
+
 @MainActor
 final class SolveEngine: ObservableObject {
     enum State {
@@ -106,21 +120,21 @@ final class SolveEngine: ObservableObject {
     }
 
     /// Solve one spend and return its raw transaction hex, or a
-    /// failure message. Awaits the solver instead of polling from the
-    /// view, so a multi-vault send can solve one vault after another
-    /// in a plain loop: each vault's solve finishes (or fails) before
-    /// the next one starts, and a failure stops the sequence without
+    /// failure. Awaits the solver instead of polling from the view,
+    /// so a multi-vault send can solve one vault after another in a
+    /// plain loop: each vault's solve finishes (or fails) before the
+    /// next one starts, and a failure stops the sequence without
     /// touching the vaults after it.
-    func solveAndSign(job: Data, sign: @escaping (UInt32) -> String?) async -> Result<String, String> {
+    func solveAndSign(job: Data, sign: @escaping (UInt32) -> String?) async -> Result<String, SolveFailure> {
         solve(job: job, resumeFrom: 0, sign: sign)
         while true {
             switch state {
             case .done(_, let rawHex):
                 return .success(rawHex)
             case .failed(let message):
-                return .failure(message)
+                return .failure(.message(message))
             case .cancelled:
-                return .failure("Solve cancelled.")
+                return .failure(.cancelled)
             default:
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
