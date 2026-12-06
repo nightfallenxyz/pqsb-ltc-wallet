@@ -72,6 +72,44 @@ PQSB quantum proofing underneath — not a dev debug screen.
   this redesign — it still has the single-vault send and the old
   debug-style UI.
 
+## MAX-send sign bug fixed (2026-12-06)
+
+Ash hit this using MAX: "Vault 1 of 4 failed: A solution was found,
+but signing it failed. Nothing was broadcast; the vault is still
+funded." Root cause: **a solver HIT is not a signable solution.**
+The solver (kernel_pool) only proves that every position has a
+candidate opening and a distinct placement exists. It does NOT prove
+the pins can be met (picks_for) nor that the arrangements left to a
+forger are within the cutoff — pqsb_try_tx() enforces both, so
+signing can return -2 at a locktime the solver just reported as a
+HIT. The Python port's own search() (qsb2/solver.py) handles exactly
+this: it checks every HIT with try_tx + items_ok and SKIPS the ones
+that do not pass, continuing the search. The app did not — the first
+HIT was final. Change = 0 was ruled out as the cause: test_wallet.c
+already signs a no-change level-80 spend, and the MAX allocations
+satisfy dest + change + fee == funding.
+
+Measured: Python sampling of random solutions (n=79,h=9,k=4, 4000
+runs) puts ~4.75% over the arrangements cutoff alone (3810 at 120,
+the rest at 240+), plus picks failures — roughly 1 in 20 solves fails
+on its first HIT, and a 4-vault MAX send has ~18% chance of hitting
+it on at least one vault. The C host test
+(PQSBCore/tests/test_max_sign.c, toy lock h=5,k=2 where HITs are
+frequent) measured a 10% bad-HIT rate (2 of 20 HITs on both a
+MAX-like change-0 spend and a normal spend with change) and that
+resuming just past a bad HIT reaches a good HIT and signs.
+
+Fix: `SignOutcome` in SolveEngine.swift. Signing now returns the C
+return code (PQSBC.signSpendDetailed): 0 = signed, -2 = HIT did not
+pass try_tx → skip it and resume the search just past that locktime
+(capped at 10 skipped HITs, then the send fails with the vault still
+funded), -3 = witness failed the C model → terminal, never resumed
+past (that would be a real bug). The solving screen says a solution
+that does not pass verification is skipped automatically. The
+multi-vault failure reporting is unchanged: if a later vault fails
+after earlier ones broadcast, those stay sent and are listed with
+their txids, and the failed vault stays funded and retryable.
+
 ## Broadcast bug fixed (2026-12-05)
 
 The first all-local build signed a spend on Ash's real iPhone but failed

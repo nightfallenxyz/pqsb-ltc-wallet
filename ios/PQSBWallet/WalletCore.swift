@@ -197,10 +197,29 @@ enum PQSBC {
     /// Sign a spend at the solved locktime. Returns the raw transaction bytes.
     /// Returns nil if there is no solution at this locktime or the witness
     /// fails the C model — it never returns a bad transaction.
+    /// Use signSpendDetailed when the caller needs to know WHY signing
+    /// failed (see below).
     static func signSpend(secret: Data, fundingTxid: Data, fundingVout: UInt32, fundingAmount: Int64,
                           destScript: Data, destAmount: Int64,
                           changeScript: Data?, changeAmount: Int64,
                           sequence: UInt32, locktime: UInt32) -> Data? {
+        signSpendDetailed(secret: secret, fundingTxid: fundingTxid, fundingVout: fundingVout,
+                          fundingAmount: fundingAmount, destScript: destScript, destAmount: destAmount,
+                          changeScript: changeScript, changeAmount: changeAmount,
+                          sequence: sequence, locktime: locktime).raw
+    }
+
+    /// Sign a spend, returning the C return code as well as the raw tx:
+    /// 0 = signed, -1 = bad arguments, -2 = no solution exists at this
+    /// locktime (the solver's HIT did not pass try_tx — pins unmet or
+    /// arrangements over the cutoff), -3 = the built witness failed the
+    /// C model. Only -2 means "skip this HIT and keep searching"; -1 and
+    /// -3 mean the spend template itself is wrong and resuming will not
+    /// help. See SignOutcome in SolveEngine.swift.
+    static func signSpendDetailed(secret: Data, fundingTxid: Data, fundingVout: UInt32, fundingAmount: Int64,
+                          destScript: Data, destAmount: Int64,
+                          changeScript: Data?, changeAmount: Int64,
+                          sequence: UInt32, locktime: UInt32) -> (raw: Data?, rc: Int32) {
         var raw = Data(count: 8192)
         var rawLen = 0
         let rawCap = raw.count // read before withUnsafeMutableBytes: Swift forbids touching `raw` inside it
@@ -231,8 +250,8 @@ enum PQSBC {
                 }
             }
         }
-        guard rc == 0, rawLen > 0 else { return nil }
-        return raw.prefix(rawLen)
+        guard rc == 0, rawLen > 0 else { return (nil, rc) }
+        return (raw.prefix(rawLen), rc)
     }
 }
 

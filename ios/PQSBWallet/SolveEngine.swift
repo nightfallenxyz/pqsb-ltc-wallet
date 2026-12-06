@@ -36,6 +36,32 @@ enum SolveFailure: Error, Equatable {
     }
 }
 
+/// What signing at a solver HIT returned. A HIT is not a guarantee:
+/// the solver (kernel_pool) only proves that every position has a
+/// candidate opening and a distinct placement exists. It does NOT
+/// prove the pins can be met or that the arrangements left to a
+/// forger are within the cutoff — pqsb_try_tx() enforces both, so
+/// signing can fail at a locktime the solver just reported as a HIT.
+/// The Python port's own search() (qsb2/solver.py) handles exactly
+/// this: it checks every HIT with try_tx + items_ok and SKIPS the
+/// ones that do not pass, continuing the search. The app must do the
+/// same — a bad HIT is a reason to keep searching, not to fail the
+/// send. (Python sampling puts ~5% of solutions over the arrangements
+/// cutoff alone; a 4-vault MAX send has ~18% chance of hitting one on
+/// at least one vault. That is the Dec 6 failure: vault 1 of 4 found
+/// a solution, signing it failed, nothing was broadcast.)
+enum SignOutcome {
+    /// The spend signed; the raw transaction hex.
+    case signed(String)
+    /// The HIT did not pass try_tx at this locktime (no solution, pins
+    /// unmet, or arrangements over the cutoff). Skip it and resume the
+    /// search just past this locktime.
+    case badHit
+    /// Signing failed for a reason that resuming will not fix (bad
+    /// arguments, or the built witness failing the C model). Terminal.
+    case failed(String)
+}
+
 @MainActor
 final class SolveEngine: ObservableObject {
     enum State {
@@ -74,8 +100,17 @@ final class SolveEngine: ObservableObject {
 
     /// Solve a spend. `job` is the job bytes from the C core; `sign` is
     /// called on the main actor with the winning locktime and must return
-    /// the raw transaction hex (or nil if signing fails).
-    func solve(job: Data, resumeFrom: UInt64, sign: @escaping (UInt32) -> String?) {
+    /// the signing outcome for it. A HIT whose signing returns `.badHit`
+    /// is skipped: the search resumes just past that locktime and keeps
+    /// going until a HIT signs or the search space (or the skip cap) is
+    /// exhausted. A `.failed` outcome ends the solve at once.
+    /// `maxSkippedHits` bounds the resume loop: if signing keeps failing
+    /// at HIT after HIT, something is wrong with the spend template
+    /// itself, not with one locktime, and the app must say so instead of
+    /// searching forever.
+    static let maxSkippedHits = 10
+
+    func solve(job: Data, resumeFrom: UInt64, sign: @escaping (UInt32) -> SignOutcome) {
         cancelRequested = false
         searched = resumeFrom
         total = UInt64(PQSBC.jobCount)
@@ -92,6 +127,7 @@ final class SolveEngine: ObservableObject {
                 return
             }
             var from = resumeFrom
+            var skippedHits = 0
             while !Task.isCancelled {
                 if cancelRequested { await self.finishCancelled(); return }
                 let result = await runChunk(jobPath: jobPath, from: from, outPath: outPath, errPath: errPath)
@@ -103,12 +139,35 @@ final class SolveEngine: ObservableObject {
                 await self.updateProgress(searched: from, seconds: result.seconds, errPath: errPath, start: start)
                 if result.hits > 0 {
                     let locktime = result.hit_locktime
-                    if let rawHex = sign(locktime) {
+                    switch sign(locktime) {
+                    case .signed(let rawHex):
                         await self.finishDone(locktime: locktime, rawTxHex: rawHex)
-                    } else {
-                        await self.fail("A solution was found, but signing it failed. Nothing was broadcast; the vault is still funded.")
+                        return
+                    case .badHit:
+                        // The solver's HIT did not pass try_tx (pins or
+                        // arrangements). Skip it and resume just past
+                        // this locktime — the next HIT may well pass.
+                        skippedHits += 1
+                        if skippedHits >= SolveEngine.maxSkippedHits {
+                            await self.fail("Several solutions were found but none passed verification. The vault is still funded — try the send again.")
+                            return
+                        }
+                        guard locktime >= PQSBC.jobStart else {
+                            await self.fail("The solver reported a locktime outside the search range. The vault is still funded — try the send again.")
+                            return
+                        }
+                        let resumeOffset = UInt64(locktime) - UInt64(PQSBC.jobStart) + 1
+                        guard resumeOffset < total else {
+                            await self.fail("The whole search range was tried without a solution that passes verification. The vault is still funded — try a new vault.")
+                            return
+                        }
+                        from = resumeOffset
+                        await self.updateProgress(searched: from, seconds: 0, errPath: errPath, start: start)
+                        continue
+                    case .failed(let message):
+                        await self.fail(message)
+                        return
                     }
-                    return
                 }
                 if from >= total {
                     await self.fail("The whole search range was tried without a solution. This should not happen for a fresh vault; try a new vault.")
@@ -125,7 +184,7 @@ final class SolveEngine: ObservableObject {
     /// plain loop: each vault's solve finishes (or fails) before the
     /// next one starts, and a failure stops the sequence without
     /// touching the vaults after it.
-    func solveAndSign(job: Data, sign: @escaping (UInt32) -> String?) async -> Result<String, SolveFailure> {
+    func solveAndSign(job: Data, sign: @escaping (UInt32) -> SignOutcome) async -> Result<String, SolveFailure> {
         solve(job: job, resumeFrom: 0, sign: sign)
         while true {
             switch state {

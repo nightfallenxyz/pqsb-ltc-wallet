@@ -629,7 +629,7 @@ struct SendView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
-            Text("On this iPhone a full level-80 solve took about 10 seconds — but one solve can be a lucky low-try draw, and a later solve can take much longer. Do not close the app while it solves. If it is killed, you can resume from where it stopped.")
+            Text("On this iPhone a full level-80 solve took about 10 seconds — but one solve can be a lucky low-try draw, and a later solve can take much longer. Do not close the app while it solves. If it is killed, you can resume from where it stopped. A solution the solver finds does not always pass verification — if one doesn't, the app keeps searching past it automatically, so a solve can take a little longer.")
                 .font(.callout)
                 .foregroundColor(.secondary)
             Button("Cancel send") {
@@ -789,11 +789,25 @@ struct SendView: View {
                 return
             }
             let result = await solver.solveAndSign(job: job) { locktime in
-                PQSBC.signSpend(secret: secret, fundingTxid: fundingTxid,
+                let (raw, rc) = PQSBC.signSpendDetailed(secret: secret, fundingTxid: fundingTxid,
                                 fundingVout: UInt32(fundingVout), fundingAmount: fundingAmount,
                                 destScript: destScript, destAmount: alloc.destAmount,
                                 changeScript: changeScript, changeAmount: alloc.changeAmount,
-                                sequence: sequence, locktime: locktime)?.hexString
+                                sequence: sequence, locktime: locktime)
+                switch rc {
+                case 0:
+                    return raw.map { SignOutcome.signed($0.hexString) } ?? .failed("Signing returned success but no transaction. Nothing was broadcast; the vault is still funded.")
+                case -2:
+                    // The solver's HIT did not pass try_tx at this
+                    // locktime (pins unmet or arrangements over the
+                    // cutoff). Not a template error — skip this HIT
+                    // and keep searching; see SignOutcome.
+                    return .badHit
+                case -3:
+                    return .failed("A solution was found, but the built spend failed the model check. Nothing was broadcast; the vault is still funded. This is a bug, not a bad locktime — report it before retrying.")
+                default:
+                    return .failed("Signing failed (error \(rc)). Nothing was broadcast; the vault is still funded.")
+                }
             }
             switch result {
             case .failure(let failure):
