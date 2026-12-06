@@ -246,6 +246,45 @@ def test_resume_after_interrupt():
           "first chunk after resume starts at the saved offset")
 
 
+def test_many_bad_hits_then_sign():
+    """Ash's recording: a HIT fails signing around section 5, the
+    search resumes, more HITs fail, and a later HIT (section 13)
+    signs. The search must never revisit a skipped HIT, the offsets
+    must stay monotonic within each sequence, and the send must
+    complete with exactly one broadcast."""
+    solver = FakeSolver({
+        5: [100_000_000],
+        7: [200_000_000],
+        9: [300_000_000],
+        13: [400_000_000],
+    })
+    seen = []
+
+    def sign(seq, lt):
+        seen.append((seq, lt))
+        if seq < 13:
+            return "badHit"
+        return f"signed:raw-{lt}"
+
+    status, raw, broadcasts, searched, seq = solve_and_sign("t8", solver, sign)
+    check(status == "success" and seq == 13, "bad HITs at 5/7/9 resume, section-13 HIT signs")
+    check(seen == [(5, JOB_START + 100_000_000), (7, JOB_START + 200_000_000),
+                   (9, JOB_START + 300_000_000), (13, JOB_START + 400_000_000)],
+          "each bad HIT signed once, in order, none revisited")
+    check(broadcasts == [raw], "exactly one spend broadcast after several bad HITs")
+    # Offsets are monotonic within a sequence and never go backwards
+    # past a skipped HIT.
+    for s in (5, 7, 9, 13):
+        starts = [c[1] for c in solver.calls if c[0] == s]
+        check(starts == sorted(starts), f"sequence {s} chunk offsets are monotonic")
+    # After each bad HIT, the next chunk in that sequence starts past it.
+    for s, hit in ((5, 100_000_000), (7, 200_000_000), (9, 300_000_000)):
+        idx = next(i for i, c in enumerate(solver.calls) if c[3] == hit)
+        later = [c for c in solver.calls[idx + 1:] if c[0] == s]
+        check(all(c[1] >= hit + 1 for c in later),
+              f"sequence {s}: no chunk after the bad HIT re-searches at or below it")
+
+
 if __name__ == "__main__":
     test_late_hit_signs()
     test_bad_hit_resumes()
@@ -253,6 +292,7 @@ if __name__ == "__main__":
     test_failure_leaves_vault_funded()
     test_hit_at_sequence_end()
     test_resume_after_interrupt()
+    test_many_bad_hits_then_sign()
     if FAILURES:
         print(f"RESULT: {len(FAILURES)} FAILURES")
         sys.exit(1)
