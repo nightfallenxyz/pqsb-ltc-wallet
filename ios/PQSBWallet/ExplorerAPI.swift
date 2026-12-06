@@ -270,7 +270,8 @@ enum ExplorerAPI {
         guard let locktime = readBytes(4) else { return nil }
         preimage.append(locktime)
         guard offset == raw.count else { return nil }
-        let hash = SHA256.hash(data: SHA256.hash(data: preimage))
+        let first = SHA256.hash(data: preimage)
+        let hash = SHA256.hash(data: Data(first))
         return Data(hash).reversed().map { String(format: "%02x", $0) }.joined()
     }
 
