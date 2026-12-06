@@ -1124,7 +1124,7 @@ final class WalletModel: ObservableObject {
         FileManager.default.fileExists(atPath: storeURL.path)
     }
 
-    /// The store file, for the lock screen's export action.
+    /// The store file, for the Settings backup action.
     var storeFileURL: URL { storeURL }
 
     /// Size of the store file in bytes, or -1 when there is no file.
@@ -1142,7 +1142,8 @@ final class WalletModel: ObservableObject {
     @Published var lastDecodeError: String?
 
     /// What the lenient salvage recovered/skipped on the last unlock
-    /// (nil when the strict decode succeeded). Shown in Settings.
+    /// (nil when the strict decode succeeded). Kept for diagnostics;
+    /// not shown in the UI.
     @Published var lastSalvageReport: String?
 
     /// True when the last unlock salvaged the store but had to skip
@@ -1287,9 +1288,7 @@ final class WalletModel: ObservableObject {
         }
         if storeExists() {
             guard let loaded = loadStoreForUnlock() else {
-                lastError = "Wallet store is unreadable. It may be corrupt — do not delete it; back it up first. " +
-                    (lastDecodeError ?? "No further detail.") +
-                    " A backup copy was saved next to the store file. Use \"Back up / export store file\" below to send it to Muse for repair."
+                lastError = "Wallet store is unreadable. Do not delete the app — that deletes the wallet data. A backup copy was saved next to the store file."
                 return false
             }
             var store = loaded.store
@@ -1399,10 +1398,12 @@ final class WalletModel: ObservableObject {
                   let key = Keychain.loadDerivedKey(context: context),
                   storeExists(),
                   let loaded = loadStoreForUnlock() else {
-                // Surface the decode error instead of failing silently:
-                // a Face ID unlock that cannot decode the store is the
-                // same Dec 6 failure as the password path.
-                lastError = lastDecodeError ?? "Face ID unlock failed. Use your password."
+                // A Face ID unlock that cannot load the store is the
+                // same failure as the password path: keep the message
+                // neutral and point at the password fallback.
+                lastError = lastDecodeError == nil
+                    ? "Face ID unlock failed. Use your password."
+                    : "Wallet store is unreadable. Do not delete the app — that deletes the wallet data. Try your password instead."
                 return false
             }
             var decoded = loaded.store
@@ -1456,7 +1457,7 @@ final class WalletModel: ObservableObject {
     /// unlock passes force: true, and only after a backup exists.
     func saveStore(force: Bool = false) {
         if storeNeedsRepair && !force {
-            lastError = "Store file needs repair (some vaults could not be decoded). Export the store file before anything overwrites it."
+            lastError = "Some wallet data could not be read, so the wallet will not overwrite the store file. Back up your wallet data from Settings first."
             return
         }
         if !force, store.vaults.isEmpty,

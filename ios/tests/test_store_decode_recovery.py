@@ -27,7 +27,8 @@ There is no Swift compiler in this sandbox, so this file does two things
    salvageHistoryEntry / salvageLostChange).
 2. Source invariants on the Swift files: backup-before-decode ordering,
    no bare `try?` decode in the unlock paths, the exact error surfaced,
-   the save guards, and the lock-screen export.
+   the save guards, and the Settings backup export (the lock screen
+   stays clean — no export or diagnostics there).
 
 Run: python3 ios/tests/test_store_decode_recovery.py
 Broadcasts nothing. Touches no network.
@@ -387,11 +388,15 @@ check("unlock re-saves only when nothing was lost and a backup exists",
       and "saveStore(force: true)" in CORE)
 check("background refresh backs up an undecodable file and does not overwrite it",
       "refreshStoreFile" in CORE and "_ = backupWalletStoreFile(data: data)" in CORE)
-check("lock screen exports the store file and shows size + decode error",
-      "Back up / export store file" in VIEW and "ShareLink(item: model.storeFileURL" in VIEW
-      and "model.storeFileDescription" in VIEW and "model.lastDecodeError" in VIEW)
-check("Settings shows the salvage report",
-      "lastSalvageReport" in VIEW and "Store recovery" in VIEW)
+check("backup/export lives in Settings, not on the lock screen",
+      "Back up wallet data" in VIEW and "ShareLink(item: model.storeFileURL" in VIEW
+      and "Section(\"Backup\")" in VIEW
+      and "Back up / export store file" not in VIEW
+      and "model.lastDecodeError" not in VIEW
+      and "model.storeFileDescription" not in VIEW)
+check("Settings shows no store-recovery section (production cleanup)",
+      "Store recovery" not in VIEW and "send it to Muse" not in VIEW
+      and "lastSalvageReport" in CORE)  # salvage still tracked in the model, just not shown
 check("new 31da544 fields are all optional/defaulted in Models.swift (schema cannot break old stores)",
       "var pendingFundingTxid: String?" in MODELS
       and "var pendingParentTxid: String?" in MODELS

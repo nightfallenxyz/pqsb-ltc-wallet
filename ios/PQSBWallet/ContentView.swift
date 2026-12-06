@@ -142,32 +142,6 @@ struct LockView: View {
                         if let error = model.lastError {
                             Text(error).foregroundColor(.red).font(.callout)
                         }
-                        // Store diagnostics + export. Shown whenever a
-                        // store file exists — including when unlock just
-                        // failed — so a corrupt file can be diagnosed
-                        // and sent for repair instead of being deleted.
-                        // The file holds no plaintext secrets: vault
-                        // secrets are AES-GCM encrypted.
-                        if model.storeExists() {
-                            VStack(spacing: 8) {
-                                Text("Store file: \(model.storeFileDescription)")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                                if let decodeError = model.lastDecodeError {
-                                    Text(decodeError)
-                                        .font(.system(.caption, design: .monospaced))
-                                        .foregroundColor(.red)
-                                }
-                                ShareLink(item: model.storeFileURL, preview: SharePreview("pqsb-wallet-store.json")) {
-                                    Label("Back up / export store file", systemImage: "square.and.arrow.up")
-                                }
-                                .buttonStyle(.bordered)
-                                Text("Only send the store file to Muse if asked, for repair. Do not delete the app — that deletes the file.")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                            .padding(.top, 8)
-                        }
                     }
                     .padding()
                     .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
@@ -685,7 +659,7 @@ struct SendView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
-            Text("A real level-80 solve takes minutes, not seconds — the puzzle needs about 3.7 billion tries on average, and desktop solves took 162–806 s. (The ~10 s iPhone solve seen in December was an all-59 test-limits vault, which needs only ~221 tries — not representative.) Do not close the app while it solves. If it is killed, retrying the same send resumes from where it stopped. A solution the solver finds does not always pass verification — if one doesn't, the app keeps searching past it automatically, so a solve can take a little longer.")
+            Text("A real level-80 solve takes minutes, not seconds — the puzzle needs about 3.7 billion tries on average, and desktop solves took 162–806 s. Do not close the app while it solves. If it is killed, retrying the same send resumes from where it stopped. A solution the solver finds does not always pass verification — if one doesn't, the app keeps searching past it automatically, so a solve can take a little longer.")
                 .font(.callout)
                 .foregroundColor(.secondary)
             Button("Cancel send") {
@@ -1101,16 +1075,6 @@ struct SettingsView: View {
     var body: some View {
         NavigationView {
             List {
-                if let report = model.lastSalvageReport {
-                    Section("Store recovery") {
-                        Text(report)
-                            .font(.callout)
-                            .foregroundColor(.orange)
-                        Text("Some entries in the store file could not be decoded, so the wallet recovered what it could and left the original file untouched. Export the store file from the lock screen and send it to Muse for repair. Do not delete the app — that deletes the file and its backup.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                }
                 Section("Network") {
                     Picker("Network", selection: Binding(
                         get: { model.store.network },
@@ -1135,6 +1099,14 @@ struct SettingsView: View {
                     }
                     Button("Lock wallet", role: .destructive) { model.lock() }
                     Text("The password encrypts every vault. Losing it locks your funds forever — there is no recovery.")
+                        .font(.callout)
+                        .foregroundColor(.secondary)
+                }
+                Section("Backup") {
+                    ShareLink(item: model.storeFileURL, preview: SharePreview("pqsb-wallet-store.json")) {
+                        Label("Back up wallet data", systemImage: "square.and.arrow.up")
+                    }
+                    Text("Exports your wallet data as a file. It contains no plaintext secrets — vaults are encrypted with your password, which you will still need to open it. Keep a copy somewhere safe: if this phone is lost, this backup is the only way back to your vaults.")
                         .font(.callout)
                         .foregroundColor(.secondary)
                 }
@@ -1169,20 +1141,17 @@ struct VaultsView: View {
             }
             if !model.store.lostChange.isEmpty {
                 Section("Unrecovered change") {
-                    Text("These look like change from your own sends, but the app has no vault for them — their secrets were never saved, so they cannot be spent and are not counted in your balance. The recovery scan checks for them on every refresh.")
+                    Text("These outputs look like change from your sends, but this wallet has no record of the vault that holds them, so they cannot be spent from here and are not counted in your balance.")
                         .font(.callout)
                         .foregroundColor(.red)
                     ForEach(model.store.lostChange) { lost in
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Unrecovered change vault found: \(shortAddress(lost.address)), \(LTC.format(lost.amountLitoshis)) — secret not saved in this app, cannot be spent.")
+                            Text("Unrecovered change: \(shortAddress(lost.address)), \(LTC.format(lost.amountLitoshis)) — no vault record for this address, so it cannot be spent from this wallet.")
                                 .font(.callout)
                                 .foregroundColor(.red)
                             Link("Spend \(shortTxid(lost.spendTxid))",
                                  destination: ExplorerAPI.explorerTxURL(txid: lost.spendTxid, network: lost.network ?? .mainnet))
                                 .font(.caption)
-                            Text("Detected \(lost.detectedAt, style: .relative) ago. If you have an iPhone backup from before the send, restoring the app's data may bring the vault back.")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
                         }
                     }
                 }
