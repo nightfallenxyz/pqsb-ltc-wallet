@@ -25,6 +25,33 @@ a WKWebView client to the Python wallet server on a PC; that client
 | Balance / history | Public Litecoin explorer API only: litecoinspace.org |
 | Broadcast | Public API only: XChain encoder (`encoder.xchain.io`), the route that proved reliable for the mainnet and testnet PQSB spends; litecoinspace push as fallback |
 
+## Change-vault persistence fix + FaceID fix (2026-12-06)
+
+Two bugs fixed in this build:
+
+- **Lost change vault (real loss, 44,985,470 litoshis).** A send on
+  Dec 6 (spend c7a93c1d…, block 3225436) paid 5,000,000 to its
+  destination and 44,985,470 of change to a fresh vault at
+  ltc1qdyr…. The broadcast call threw, the app's one-shot outspend
+  check missed the just-broadcast transaction, and the old cleanup
+  deleted the change vault — secret and all — while the tx was
+  actually out. The coins are still on-chain, unspent, but the
+  secret was never saved anywhere else, there is no seed phrase,
+  and the Keychain holds only the password-derived key, so the app
+  cannot recover them. The fix: the change vault's pending txid is
+  recorded before broadcast, a pending vault is never discarded,
+  the outspend check is retried, and every refresh reconciles
+  pending vaults against their spend tx (matched by address) and
+  flags any P2WSH output of the wallet's own spends that no vault
+  claims. That last check runs on every refresh and would have
+  flagged ltc1qdyr… on the next launch.
+- **Face ID login.** The lock screen called the biometric Keychain
+  check inline in its view body, so every keystroke in the password
+  field prompted Face ID, and the stray prompts broke the real
+  unlock attempt. The check is now cached once on the model and
+  refreshed only when the lock screen appears, and the Keychain
+  query itself never prompts.
+
 ## Clean main-wallet redesign + multi-vault sends (2026-12-06)
 
 The app is now a normal, mainable Litecoin wallet first, with the

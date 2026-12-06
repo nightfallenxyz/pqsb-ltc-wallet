@@ -85,12 +85,20 @@ struct LockView: View {
                             .tint(litecoinBlue)
                             .controlSize(.large)
                             .disabled(password.isEmpty || busy)
-                            if Keychain.hasDerivedKey() {
+                            if model.faceIDAvailable {
                                 // One tap, one prompt: the button is
                                 // disabled while an attempt is in flight,
                                 // and a failed attempt never re-prompts
                                 // on its own — the password field below
                                 // is always there as the fallback.
+                                // This reads the model's cached flag,
+                                // never Keychain.hasDerivedKey() inline:
+                                // calling that in the body ran a
+                                // biometric Keychain query on every
+                                // re-render, so every keystroke in the
+                                // password field prompted Face ID, and
+                                // the stray prompts broke the real
+                                // unlock attempt too.
                                 Button {
                                     Task {
                                         if await model.unlockWithFaceID() { password = "" }
@@ -151,6 +159,10 @@ struct LockView: View {
             .navigationTitle("PQSB Wallet")
             .navigationBarTitleDisplayMode(.inline)
         }
+        // Refresh the cached Face ID flag ONCE when the lock screen
+        // appears. onAppear does not re-run on keystrokes or body
+        // re-renders, so typing the password never prompts Face ID.
+        .onAppear { model.refreshFaceIDAvailability() }
     }
 }
 
@@ -850,10 +862,37 @@ struct SendView: View {
                 }
                 return
             case .success(let rawHex):
+                // The spend is signed. Before ANYTHING else — before
+                // the post-solve re-validation, before broadcast —
+                // record its txid on the change vault and save. The
+                // txid is computed from the signed raw transaction
+                // itself, so it is known before the broadcast call.
+                // From this point on the change vault is NEVER
+                // discarded: the transaction may already be on the
+                // chain even if the broadcast call below throws (the
+                // explorer can lag the mempool), and the next refresh
+                // reconciles the pending vault against that txid. The
+                // Dec 6 loss (44,985,470 litoshis to ltc1qdyr…) was a
+                // change vault discarded after a broadcast that had
+                // actually gone out — this ordering makes that
+                // impossible: the vault is saved as pending before the
+                // broadcast is even attempted.
+                let pendingTxid = ExplorerAPI.txid(ofRawHex: rawHex)
+                if let changeVault, let pendingTxid,
+                   let idx = model.store.vaults.firstIndex(where: { $0.id == changeVault.id }) {
+                    model.store.vaults[idx].pendingFundingTxid = pendingTxid
+                    model.store.vaults[idx].pendingParentTxid = fundingTxidHex
+                    model.store.vaults[idx].pendingParentVout = fundingVout
+                    model.saveStore()
+                }
                 // Post-solve re-validation (TOCTOU): the funding UTXO
                 // must still be exactly as cached right before
                 // broadcast. If it changed during the minutes-long
                 // solve, the signed tx is stale — do not broadcast it.
+                // The change vault stays pending (never discarded
+                // here): the next refresh clears it, because the
+                // pending tx will not be found on-chain and the
+                // parent UTXO is still unspent.
                 switch await model.validateFundingUTXO(vault) {
                 case .ok:
                     break
@@ -885,14 +924,35 @@ struct SendView: View {
                     // spend IS out — record it as a success, keep the
                     // change vault, and never retry (a retry would
                     // conflict with the tx already out).
-                    if let txid = await model.checkSpendBroadcast(fundingTxid: fundingTxidHex, fundingVout: fundingVout, network: model.network) {
+                    // The check is retried: the explorer can lag the
+                    // mempool by seconds, and a single immediate check
+                    // that misses a just-broadcast tx is what lost the
+                    // Dec 6 change vault (44,985,470 litoshis to
+                    // ltc1qdyr… from spend c7a93c1d…).
+                    var foundTxid: String?
+                    for _ in 0..<3 {
+                        if let txid = await model.checkSpendBroadcast(fundingTxid: fundingTxidHex, fundingVout: fundingVout, network: model.network) {
+                            foundTxid = txid
+                            break
+                        }
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    }
+                    if let txid = foundTxid {
                         recordBroadcast(vault: vault, changeVault: changeVault, alloc: alloc, txid: txid, index: index)
                         sentResults.append(SentResult(txid: txid, amount: alloc.destAmount))
                         phase = .solving
                         continue
                     }
-                    if let changeVault { model.discardUnfundedVault(changeVault.id) }
-                    failedMessage = "Vault \(index + 1) of \(plan.count): the spend was signed but the broadcast failed: \(error.localizedDescription). The vault is still funded — retry it."
+                    // The broadcast failed AND the chain does not show
+                    // the spend (yet). The change vault is KEPT as
+                    // pending — never discarded here. If the tx turns
+                    // up on-chain, the next refresh funds it from the
+                    // pending txid; if it never appears and the parent
+                    // UTXO is still unspent, the refresh clears the
+                    // pending flag and the vault is safe to retry or
+                    // discard then. Deleting it now, on a single
+                    // missed outspend check, is how funds were lost.
+                    failedMessage = "Vault \(index + 1) of \(plan.count): the spend was signed but the broadcast failed: \(error.localizedDescription). The chain does not show the spend yet, so the vault is still funded and the change vault is kept as pending — check again in a minute before retrying."
                     phase = .failed
                     return
                 }
@@ -924,10 +984,19 @@ struct SendView: View {
             model.store.vaults[idx].fundingConfirmed = false
             model.store.vaults[idx].confirmedAmount = 0
             model.store.vaults[idx].unconfirmedAmount = alloc.changeAmount
+            // The spend is now on-chain: the pending flag has done its
+            // job and is cleared. (vout 1 is the change output in this
+            // construction — dest is vout 0 — verified against the real
+            // spends; the refresh reconciliation matches by address
+            // and would correct this if it were ever wrong.)
+            model.store.vaults[idx].pendingFundingTxid = nil
+            model.store.vaults[idx].pendingParentTxid = nil
+            model.store.vaults[idx].pendingParentVout = nil
         }
         model.store.history.append(HistoryEntry(id: UUID(), date: Date(), kind: "send", txid: txid,
                                                 amountLitoshis: alloc.destAmount,
-                                                note: "PQSB level-80 spend, vault \(index + 1) of \(totalVaults), fee \(PQSBC.fee) litoshis"))
+                                                note: "PQSB level-80 spend, vault \(index + 1) of \(totalVaults), fee \(PQSBC.fee) litoshis",
+                                                destination: pendingDestination))
         model.saveStore()
     }
 }
@@ -1061,6 +1130,26 @@ struct VaultsView: View {
                 Text("Every vault holds one UTXO and is spent once, then retired. You do not need to manage these — the app does it automatically. They are listed here so you can check an address or a transaction.")
                     .font(.callout)
                     .foregroundColor(.secondary)
+            }
+            if !model.store.lostChange.isEmpty {
+                Section("Unrecovered change") {
+                    Text("These look like change from your own sends, but the app has no vault for them — their secrets were never saved, so they cannot be spent and are not counted in your balance. The recovery scan checks for them on every refresh.")
+                        .font(.callout)
+                        .foregroundColor(.red)
+                    ForEach(model.store.lostChange) { lost in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Unrecovered change vault found: \(shortAddress(lost.address)), \(LTC.format(lost.amountLitoshis)) — secret not saved in this app, cannot be spent.")
+                                .font(.callout)
+                                .foregroundColor(.red)
+                            Link("Spend \(shortTxid(lost.spendTxid))",
+                                 destination: ExplorerAPI.explorerTxURL(txid: lost.spendTxid, network: lost.network ?? .mainnet))
+                                .font(.caption)
+                            Text("Detected \(lost.detectedAt, style: .relative) ago. If you have an iPhone backup from before the send, restoring the app's data may bring the vault back.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
             }
             Section("Vaults") {
                 if model.store.vaults.isEmpty {

@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// Network access for the all-local wallet. This is the ONLY network use:
 /// public Litecoin explorer APIs for balance/history/broadcast. There is no
@@ -181,6 +182,140 @@ enum ExplorerAPI {
             throw broadcastError("litecoinspace push failed: HTTP \(status)\(detail.isEmpty ? "" : ": \(detail)")")
         }
         return try validatedTxid(String(data: data, encoding: .utf8) ?? "")
+    }
+
+    // MARK: - Transaction id of a signed raw transaction
+    //
+    // The txid is the double-SHA256 of the transaction WITHOUT its
+    // witness, in display (reversed) order. The app computes it from
+    // the signed raw hex BEFORE broadcasting, and stores it on the
+    // change vault as pendingFundingTxid — so a change vault can be
+    // reconciled against the chain even if the broadcast call itself
+    // throws or the app is killed right after broadcasting. Verified
+    // against the real spend hexes on disk (see
+    // ios/tests/test_change_vault_persistence.py).
+    static func txid(ofRawHex rawHex: String) -> String? {
+        guard let raw = Data(hex: rawHex), raw.count > 10 else { return nil }
+        var offset = 0
+        func readByte() -> UInt8? {
+            guard offset < raw.count else { return nil }
+            defer { offset += 1 }
+            return raw[offset]
+        }
+        func readBytes(_ n: Int) -> Data? {
+            guard offset + n <= raw.count else { return nil }
+            defer { offset += n }
+            return raw[offset..<(offset + n)]
+        }
+        func readVarInt() -> UInt64? {
+            guard let first = readByte() else { return nil }
+            switch first {
+            case 0xfd:
+                guard let b = readBytes(2) else { return nil }
+                return UInt64(b[0]) | (UInt64(b[1]) << 8)
+            case 0xfe:
+                guard let b = readBytes(4) else { return nil }
+                return UInt64(b[0]) | (UInt64(b[1]) << 8) | (UInt64(b[2]) << 16) | (UInt64(b[3]) << 24)
+            case 0xff:
+                guard let b = readBytes(8) else { return nil }
+                var v: UInt64 = 0
+                for i in 0..<8 { v |= UInt64(b[i]) << (8 * i) }
+                return v
+            default:
+                return UInt64(first)
+            }
+        }
+        // version (4 bytes) — part of the txid preimage.
+        guard let version = readBytes(4) else { return nil }
+        var preimage = Data(version)
+        // SegWit marker 0x00 + flag: NOT part of the txid preimage.
+        var isSegwit = false
+        if raw.count > offset + 1, raw[offset] == 0x00, raw[offset + 1] != 0x00 {
+            isSegwit = true
+            offset += 2
+        }
+        // Inputs.
+        guard let vinCount = readVarInt() else { return nil }
+        preimage.append(contentsOf: encodeVarInt(vinCount))
+        for _ in 0..<vinCount {
+            guard let prevTxid = readBytes(32), let vout = readBytes(4),
+                  let scriptLen = readVarInt(), let script = readBytes(Int(scriptLen)),
+                  let sequence = readBytes(4) else { return nil }
+            preimage.append(prevTxid)
+            preimage.append(vout)
+            preimage.append(contentsOf: encodeVarInt(scriptLen))
+            preimage.append(script)
+            preimage.append(sequence)
+        }
+        // Outputs.
+        guard let voutCount = readVarInt() else { return nil }
+        preimage.append(contentsOf: encodeVarInt(voutCount))
+        for _ in 0..<voutCount {
+            guard let value = readBytes(8),
+                  let scriptLen = readVarInt(), let script = readBytes(Int(scriptLen)) else { return nil }
+            preimage.append(value)
+            preimage.append(contentsOf: encodeVarInt(scriptLen))
+            preimage.append(script)
+        }
+        // Witness (segwit only): skipped — not part of the txid.
+        if isSegwit {
+            for _ in 0..<vinCount {
+                guard let itemCount = readVarInt() else { return nil }
+                for _ in 0..<itemCount {
+                    guard let len = readVarInt(), readBytes(Int(len)) != nil else { return nil }
+                }
+            }
+        }
+        // Locktime (4 bytes) — part of the txid preimage.
+        guard let locktime = readBytes(4) else { return nil }
+        preimage.append(locktime)
+        guard offset == raw.count else { return nil }
+        let hash = SHA256.hash(data: SHA256.hash(data: preimage))
+        return Data(hash).reversed().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func encodeVarInt(_ v: UInt64) -> [UInt8] {
+        if v < 0xfd { return [UInt8(v)] }
+        if v <= 0xffff { return [0xfd, UInt8(v & 0xff), UInt8((v >> 8) & 0xff)] }
+        if v <= 0xffff_ffff {
+            return [0xfe, UInt8(v & 0xff), UInt8((v >> 8) & 0xff), UInt8((v >> 16) & 0xff), UInt8((v >> 24) & 0xff)]
+        }
+        var out: [UInt8] = [0xff]
+        for i in 0..<8 { out.append(UInt8((v >> (8 * i)) & 0xff)) }
+        return out
+    }
+
+    // MARK: - Fetch one transaction (for change-vault reconciliation)
+
+    struct TxVout: Decodable {
+        var scriptpubkey_address: String?
+        var scriptpubkey_type: String?
+        var value: Int64?
+    }
+
+    struct TxInfo: Decodable {
+        var txid: String
+        var vout: [TxVout]
+        var status: TxStatus?
+        struct TxStatus: Decodable { var confirmed: Bool? }
+    }
+
+    /// Fetch a transaction's outputs, or nil when the explorer has no
+    /// such transaction (404 — it never broadcast, or has not reached
+    /// this explorer yet). Other failures throw. The distinction
+    /// matters: a 404 must never be treated as "the spend did not
+    /// happen" on its own (see Vault.pendingFundingTxid), but it is
+    /// the signal — combined with the parent UTXO still being unspent
+    /// — that the spend definitively never went out.
+    static func fetchTx(txid: String, network: PQSBNetwork) async throws -> TxInfo? {
+        let url = URL(string: "\(network.explorerBase)/tx/\(txid)")!
+        var request = URLRequest(url: url)
+        request.setValue("PQSBWallet/0.1 (Litecoin PQSB wallet)", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        if http.statusCode == 404 { return nil }
+        guard (200..<300).contains(http.statusCode) else { throw URLError(.badServerResponse) }
+        return try JSONDecoder().decode(TxInfo.self, from: data)
     }
 
     /// Explorer page for a transaction (opened in Safari, not in-app).

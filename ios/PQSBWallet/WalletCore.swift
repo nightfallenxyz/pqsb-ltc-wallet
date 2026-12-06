@@ -99,13 +99,30 @@ enum Keychain {
         return item as? Data
     }
 
+    /// Whether a Face ID derived key exists. NEVER prompts: the query
+    /// skips the authentication UI, so it is safe to call from anywhere
+    /// — but callers must still not call it from a view body (see
+    /// WalletModel.faceIDAvailable): the result is cached on the model
+    /// and refreshed only on lock-screen appear / after enabling Face
+    /// ID. The old LockView called this inline in its body, so every
+    /// SwiftUI re-render — including every keystroke in the password
+    /// field — ran SecItemCopyMatching on the biometry-protected item
+    /// and showed a Face ID prompt. That is the "every char triggers
+    /// it" bug, and the stray prompts also consumed/interfered with
+    /// the biometric context before a real unlock attempt ran, which
+    /// is why Face ID login itself kept failing.
+    /// With the UI skipped, a biometry item answers
+    /// errSecInteractionNotAllowed when it exists (it needs interaction
+    /// to return anything) — that status means "exists", not "absent".
     static func hasDerivedKey() -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: account,
             kSecReturnData as String: false,
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUISkip,
         ]
-        return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+        let status = SecItemCopyMatching(query as CFDictionary, nil)
+        return status == errSecSuccess || status == errSecInteractionNotAllowed
     }
 
     static func deleteDerivedKey() {
@@ -419,6 +436,49 @@ enum BackgroundVaultManager {
         })
         for vault in vaults {
             var v = vault
+            // Reconcile a pending change vault (see Vault
+            // .pendingFundingTxid): a spend whose txid was recorded
+            // before broadcast. If the transaction exists on-chain,
+            // fund this vault from the output that pays its address
+            // (matched by address, never by a hardcoded vout — the
+            // old recordBroadcast assumed vout 1). If the explorer
+            // has no such transaction AND the parent UTXO is still
+            // unspent, the spend definitively never went out and the
+            // pending flag is cleared — the vault becomes a plain
+            // unfunded vault again. A 404 alone never clears it:
+            // the explorer can lag the mempool by minutes, and
+            // clearing on a lag is exactly how the Dec 6 change
+            // vault (44,985,470 litoshis) was lost.
+            if !v.isSpent, let pendingTxid = v.pendingFundingTxid, v.fundingTxid == nil {
+                do {
+                    if let tx = try await ExplorerAPI.fetchTx(txid: pendingTxid, network: v.network) {
+                        if let match = tx.vout.enumerated().first(where: { $0.element.scriptpubkey_address == v.address }),
+                           let value = match.element.value {
+                            v.fundingTxid = pendingTxid
+                            v.fundingVout = match.offset
+                            v.fundingAmount = value
+                            v.isChange = true
+                            let confirmed = tx.status?.confirmed == true
+                            v.fundingConfirmed = confirmed
+                            v.confirmedAmount = confirmed ? value : 0
+                            v.unconfirmedAmount = confirmed ? 0 : value
+                            v.pendingFundingTxid = nil
+                            v.pendingParentTxid = nil
+                            v.pendingParentVout = nil
+                        }
+                    } else if let parentTxid = v.pendingParentTxid, let parentVout = v.pendingParentVout {
+                        let parent = try? await ExplorerAPI.outspend(txid: parentTxid, vout: parentVout, network: v.network)
+                        if parent?.spent == false {
+                            v.pendingFundingTxid = nil
+                            v.pendingParentTxid = nil
+                            v.pendingParentVout = nil
+                        }
+                    }
+                } catch {
+                    // Explorer unreachable: leave the pending flag
+                    // exactly as it is; the next refresh retries.
+                }
+            }
             do {
                 let utxos = try await ExplorerAPI.utxos(address: v.address, network: v.network)
                 if v.isSpent {
@@ -448,16 +508,26 @@ enum BackgroundVaultManager {
                             out.append(sibling(of: v, utxo: u))
                         }
                     } else if v.fundingTxid != nil {
-                        // Tracked UTXO is gone but the address still has
-                        // UTXOs: it was spent. Retire this record, then
-                        // make a sibling per UTXO that is actually there.
+                        // Tracked UTXO is not in the address's UTXO
+                        // list but the address still has UTXOs. The old
+                        // code retired the record unconditionally here —
+                        // but a UTXO can be missing from one explorer
+                        // response while the vault is still unspent
+                        // (lag, pagination, a stale cache). Retire ONLY
+                        // when the outspend check proves it was spent;
+                        // when it was not spent, keep the cached funding
+                        // values and just add siblings for the extra
+                        // UTXOs. Retiring on a missing list entry mangled
+                        // live vaults into spent records with siblings.
                         let spent = try? await ExplorerAPI.outspend(txid: v.fundingTxid!, vout: v.fundingVout!, network: v.network)
-                        v.isSpent = true
-                        v.spendTxid = spent?.txid ?? v.spendTxid
-                        v.fundingAmount = 0
-                        v.confirmedAmount = 0
-                        v.unconfirmedAmount = 0
-                        v.fundingConfirmed = false
+                        if spent?.spent == true {
+                            v.isSpent = true
+                            v.spendTxid = spent?.txid ?? v.spendTxid
+                            v.fundingAmount = 0
+                            v.confirmedAmount = 0
+                            v.unconfirmedAmount = 0
+                            v.fundingConfirmed = false
+                        }
                         for u in utxos {
                             guard !claimed.contains(key(v.address, u)) else { continue }
                             claimed.insert(key(v.address, u))
@@ -833,8 +903,24 @@ final class WalletModel: ObservableObject {
     /// removes vaults that never received funds, so a change vault from
     /// a successful broadcast — which has a funding txid by then — is
     /// never touched.
+    ///
+    /// NEVER discards a vault with a pending funding txid: once a
+    /// spend has been signed, its transaction may already be on the
+    /// chain even if the broadcast call reported failure (the
+    /// explorer can lag the mempool, and a single immediate outspend
+    /// check can miss it). The Dec 6 loss was exactly this: the
+    /// broadcast threw, the outspend check missed the just-broadcast
+    /// tx c7a93c1d…, and this function deleted the change vault —
+    /// 44,985,470 litoshis to ltc1qdyr… — while the tx was actually
+    /// out. A pending vault is reconciled by the next refresh
+    /// instead (see refreshVaults): it is funded from the tx if the
+    /// tx exists, and only cleared when the tx is absent AND the
+    /// parent UTXO is still unspent. Safe to discard: a vault whose
+    /// solve failed before any transaction was signed.
     func discardUnfundedVault(_ id: UUID) {
-        store.vaults.removeAll { $0.id == id && ($0.fundingAmount ?? 0) == 0 && $0.fundingTxid == nil }
+        store.vaults.removeAll {
+            $0.id == id && ($0.fundingAmount ?? 0) == 0 && $0.fundingTxid == nil && $0.pendingFundingTxid == nil
+        }
         saveStore()
     }
 
@@ -919,13 +1005,16 @@ final class WalletModel: ObservableObject {
         sessionKey = nil
         store = WalletStore()
         isUnlocked = false
+        refreshFaceIDAvailability()
     }
 
     /// Enable Face ID unlock: stores the current session's derived key in
     /// the Keychain. The password stays the fallback.
     func enableFaceID() -> Bool {
         guard let key = sessionKey else { return false }
-        return Keychain.saveDerivedKey(key)
+        let ok = Keychain.saveDerivedKey(key)
+        if ok { refreshFaceIDAvailability() }
+        return ok
     }
 
     /// True while a Face ID attempt is in flight. One attempt at a
@@ -935,6 +1024,23 @@ final class WalletModel: ObservableObject {
     /// and the password field stays usable. The user taps
     /// "Unlock with Face ID" again only if they choose to.
     @Published var faceIDInFlight = false
+
+    /// Whether a Face ID derived key exists, cached once — the lock
+    /// screen reads ONLY this flag. Never call Keychain.hasDerivedKey()
+    /// from a view body: it ran SecItemCopyMatching on the
+    /// biometry-protected item on every re-render, so every keystroke
+    /// in the password field prompted Face ID, and the stray prompts
+    /// broke the real unlock attempt. This flag is refreshed only on
+    /// lock-screen appear and after Face ID is enabled/disabled, never
+    /// on keystrokes or re-renders.
+    @Published var faceIDAvailable = false
+
+    /// Refresh the cached Face ID flag (one Keychain query, no prompt —
+    /// see Keychain.hasDerivedKey). Called from the lock screen's
+    /// onAppear and after enableFaceID().
+    func refreshFaceIDAvailability() {
+        faceIDAvailable = Keychain.hasDerivedKey()
+    }
 
     /// Try Face ID unlock. Returns true if the Keychain key opened the store.
     /// The store verifier is checked here too, so a stale or wrong
@@ -1058,10 +1164,54 @@ final class WalletModel: ObservableObject {
         store.vaults = await BackgroundVaultManager.refreshVaults(store.vaults)
         store.lastBackgroundRefreshAt = Date()
         saveStore()
+        await reconcileSpendOutputs()
         if let id = currentID,
            let vault = store.vaults.first(where: { $0.id == id }),
            (vault.fundingAmount ?? 0) > 0, wasFunded == 0 {
             ensureFreshReceiveVault()
         }
+    }
+
+    /// Startup self-check: reconcile the store against the chain.
+    /// For every spend the wallet recorded, fetch the transaction and
+    /// look at its outputs. A P2WSH output whose address no vault in
+    /// the store claims is either a change vault whose record was
+    /// lost, or a P2WSH destination the user sent to. It is recorded
+    /// permanently in store.lostChange and shown as a warning in
+    /// Settings > Vaults — never hidden, never counted in the balance.
+    /// The destination address of sends made after this fix is
+    /// recorded in history and excluded, so a P2WSH destination is
+    /// not flagged; older sends have no recorded destination, so
+    /// their flagged outputs carry that ambiguity in the warning
+    /// text. Only spends not yet reconciled are fetched, so this
+    /// costs one explorer call per new spend, not one per refresh.
+    func reconcileSpendOutputs() async {
+        guard isUnlocked else { return }
+        let knownAddresses = Set(store.vaults.map { $0.address })
+        let destinations = Set(store.history.compactMap { $0.destination })
+        // (spend txid, the network of the vault that made it): a spend
+        // is fetched on its own vault's network, not the currently
+        // selected one — Ash's spends span both networks.
+        let spends = store.vaults.compactMap { v -> (String, PQSBNetwork)? in
+            guard let txid = v.spendTxid else { return nil }
+            return (txid, v.network)
+        }
+        let pending = spends.filter { !store.reconciledSpendTxids.contains($0.0) }
+        guard !pending.isEmpty else { return }
+        for (txid, network) in pending {
+            defer { store.reconciledSpendTxids.append(txid) }
+            guard let tx = try? await ExplorerAPI.fetchTx(txid: txid, network: network) else { continue }
+            for vout in tx.vout {
+                guard vout.scriptpubkey_type == "v0_p2wsh",
+                      let address = vout.scriptpubkey_address,
+                      let value = vout.value,
+                      !knownAddresses.contains(address),
+                      !destinations.contains(address),
+                      !store.lostChange.contains(where: { $0.address == address && $0.spendTxid == txid }) else { continue }
+                store.lostChange.append(LostChange(id: UUID(), spendTxid: txid, address: address,
+                                                   amountLitoshis: value, detectedAt: Date(), network: network))
+            }
+        }
+        saveStore()
     }
 }
