@@ -81,9 +81,11 @@ void pqsb_bip143_digest(const pqsb_tx *tx, int index, const uint8_t *script_code
                         size_t code_len, int64_t amount, u256 *digest_out);
 void pqsb_tx_serialize(const pqsb_tx *tx, const uint8_t **witness, const size_t *wit_lens,
                        int wit_count, int with_witness, uint8_t *out, size_t *out_len);
-/* Full serialization with a witness (items = witness stack, script last). */
+/* Full serialization with a witness (items = witness stack, script last).
+ * out_cap is the size of `out`; returns 0 (instead of overflowing the
+ * buffer) when the serialized spend does not fit. */
 size_t pqsb_tx_serialize_wit(const pqsb_tx *tx, const uint8_t **items, const size_t *item_lens,
-                             int n_items, uint8_t *out);
+                             int n_items, uint8_t *out, size_t out_cap);
 void pqsb_tx_txid(const pqsb_tx *tx, uint8_t out[32]);
 
 /* Addresses (Litecoin) */

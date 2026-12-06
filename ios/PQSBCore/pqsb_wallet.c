@@ -167,8 +167,9 @@ int pqsb_wallet_sign_spend_limits(const uint8_t *secret, size_t secret_len,
             char why[256];
             if (pqsb_model_run(items[n_items - 1], wlens[n_items - 1], items, wlens,
                                n_items - 1, &tx, 0, funding_amount, why, sizeof why)) {
-                size_t n = pqsb_tx_serialize_wit(&tx, items, wlens, n_items, raw_tx);
+                size_t n = pqsb_tx_serialize_wit(&tx, items, wlens, n_items, raw_tx, raw_size);
                 if (n > 0 && n <= raw_size) { *raw_len = n; rc = 0; }
+                else rc = -3; /* serialized spend did not fit the buffer: fail, do not overflow */
             } else rc = -3;
         }
     }

@@ -1447,6 +1447,11 @@ static int run_subset(const char **paths, int n_jobs, uint64_t from, uint64_t li
         }
     }
     printf("DONE searched=%llu seconds=%.2f hits=%d\n", (unsigned long long)searched, now_s() - t0, hits_out);
+    /* Same per-call leak as main() below: free the device buffers
+     * instead of retaining them until process death. */
+    cudaFree(d_job);
+    cudaFree(d_hit_cnt);
+    cudaFree(d_hits);
     free(h);
     return 0;
 }
@@ -1578,5 +1583,14 @@ int main(int argc, char **argv) {
         }
     }
     printf("DONE searched=%llu seconds=%.2f hits=%d\n", (unsigned long long)searched, now_s() - start, hits_out);
+    /* Free the device buffers: on the host build these are plain
+     * mallocs, and the iOS app calls this main() once per solver
+     * chunk — hundreds of times per level-80 solve. Without the
+     * frees every chunk leaked ~86 KB (DevJob + hit buffers), tens
+     * of MB over a full solve, retained until the process died: pure
+     * memory pressure on a phone that is already hot from solving. */
+    cudaFree(d_job);
+    cudaFree(d_hit_cnt);
+    cudaFree(d_hits);
     return 0;
 }

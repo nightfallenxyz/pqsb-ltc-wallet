@@ -58,6 +58,41 @@ extern "C" int pqsb_solve(const char *job_path, uint64_t from, uint64_t limit, i
     if (!job_path || !result || threads < 1 || threads > 64) return -1;
     memset(result, 0, sizeof *result);
 
+    /* Guard the vendored solver's process-killing failure modes
+     * BEFORE calling it. pqsb_solver_main() calls die() — exit(2) —
+     * on a job file it cannot open or read, and on a start offset
+     * past the end of the search space; check() calls exit(3) on a
+     * failed allocation. In-process, exit() is an instant app death
+     * with no error, no "failed" screen, and no broadcast — exactly
+     * the Dec 6 crash report (freeze at solve completion, then the
+     * app is gone). The job was validated when it was built, so
+     * re-validating the file on disk here only fires if the file
+     * changed under us (tmp purge, truncated write) — and then a
+     * clean -1 beats killing the app: the Swift layer fails the
+     * send, the vault stays funded, and the user retries.
+     * The job's search count lives at byte offset 232 (see
+     * pqsb_job_validate); `from` must be inside [0, count). */
+    {
+        FILE *jf = fopen(job_path, "rb");
+        if (!jf) return -1;
+        fseek(jf, 0, SEEK_END);
+        long fsize = ftell(jf);
+        fseek(jf, 0, SEEK_SET);
+        if (fsize < 248) { fclose(jf); return -1; }
+        uint8_t *jbuf = (uint8_t *)malloc((size_t)fsize);
+        if (!jbuf) { fclose(jf); return -1; }
+        size_t got = fread(jbuf, 1, (size_t)fsize, jf);
+        fclose(jf);
+        if (got != (size_t)fsize || !pqsb_job_validate(jbuf, (size_t)fsize)) {
+            free(jbuf);
+            return -1;
+        }
+        uint64_t count = 0;
+        memcpy(&count, jbuf + 232, 8);
+        free(jbuf);
+        if (count == 0 || from >= count) return -1;
+    }
+
     int out_fd = out_path ? open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0600) : open("/dev/null", O_WRONLY);
     int err_fd = err_path ? open(err_path, O_WRONLY | O_CREAT | O_TRUNC, 0600) : open("/dev/null", O_WRONLY);
     if (out_fd < 0 || err_fd < 0) {

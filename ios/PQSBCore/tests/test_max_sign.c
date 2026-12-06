@@ -99,7 +99,7 @@ static int sign_toy(const pqsb_lock *lock, const pqsb_tx *tx, int64_t amount,
     char why[256];
     if (!pqsb_model_run(items[n_items - 1], wlens[n_items - 1], items, wlens,
                         n_items - 1, tx, 0, amount, why, sizeof why)) return -3;
-    size_t n = pqsb_tx_serialize_wit(tx, items, wlens, n_items, raw_out);
+    size_t n = pqsb_tx_serialize_wit(tx, items, wlens, n_items, raw_out, 8192);
     if (n == 0) return -3;
     *raw_len = n;
     return 0;

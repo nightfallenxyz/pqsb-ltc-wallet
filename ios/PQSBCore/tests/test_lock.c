@@ -239,7 +239,7 @@ int main(int argc, char **argv) {
         char expect_txid[80]; json_str(js, "txid", expect_txid, sizeof expect_txid);
         printf("     unsigned txid: %s\n", txid0_str);
         CHECK(strcmp(txid0_str, expect_txid) == 0, "unsigned txid matches Python");
-        uint8_t raw2[8192]; size_t rn = pqsb_tx_serialize_wit(&tx, items, wlens, n_items, raw2);
+        uint8_t raw2[8192]; size_t rn = pqsb_tx_serialize_wit(&tx, items, wlens, n_items, raw2, sizeof raw2);
         uint8_t txid[32]; pqsb_sha256d(raw2, rn, txid);
         char txid_str[65]; for (int k = 0; k < 32; k++) sprintf(txid_str + 2*k, "%02x", txid[31-k]);
         char expect_wtxid[80]; json_str(js, "wtxid", expect_wtxid, sizeof expect_wtxid);

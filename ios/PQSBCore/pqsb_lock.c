@@ -317,20 +317,39 @@ void pqsb_tx_serialize(const pqsb_tx *tx, const uint8_t **witness, const size_t 
 /* The serialize above handles witness via a separate helper below, because
  * the witness is an array of items, not a blob. */
 size_t pqsb_tx_serialize_wit(const pqsb_tx *tx, const uint8_t **items, const size_t *item_lens,
-                             int n_items, uint8_t *out) {
+                             int n_items, uint8_t *out, size_t out_cap) {
+    /* Bounded: the old signature took no capacity and wrote past the
+     * end of the caller's buffer if the witness ever grew past it —
+     * a heap overflow in the signing step, which runs right where
+     * the Dec 6 crash happened (freeze at solve completion, then
+     * the app dies instead of showing Sent). A real spend is ~4 KB
+     * against the app's 8 KB buffer, so this never fires on a valid
+     * spend; an oversized one now returns 0 and the caller fails
+     * the sign instead of corrupting memory. */
     uint8_t *p = out;
-    put_u32le(p, (uint32_t)tx->version); p += 4;
-    *p++ = 0; *p++ = 1;
-    p += varint(tx->n_inputs, p);
+    uint8_t *end = out + out_cap;
+#define SER_ROOM(n) do { if ((size_t)(end - p) < (size_t)(n)) return 0; } while (0)
+    SER_ROOM(4); put_u32le(p, (uint32_t)tx->version); p += 4;
+    SER_ROOM(2); *p++ = 0; *p++ = 1;
+    SER_ROOM(9); p += varint(tx->n_inputs, p);
     for (int i = 0; i < tx->n_inputs; i++) {
-        p += outpoint_bytes(&tx->inputs[i], p);
-        *p++ = 0; put_u32le(p, tx->inputs[i].sequence); p += 4;
+        SER_ROOM(41); p += outpoint_bytes(&tx->inputs[i], p);
+        SER_ROOM(5); *p++ = 0; put_u32le(p, tx->inputs[i].sequence); p += 4;
     }
-    p += varint(tx->n_outputs, p);
-    p += outputs_bytes(tx, p);
-    p += varint(n_items, p);
-    for (int i = 0; i < n_items; i++) { p += varint(item_lens[i], p); memcpy(p, items[i], item_lens[i]); p += item_lens[i]; }
-    put_u32le(p, tx->locktime); p += 4;
+    SER_ROOM(9); p += varint(tx->n_outputs, p);
+    for (int i = 0; i < tx->n_outputs; i++) {
+        SER_ROOM(8 + 9 + tx->outputs[i].script_len);
+        put_u64le(p, (uint64_t)tx->outputs[i].value); p += 8;
+        p += varint(tx->outputs[i].script_len, p);
+        memcpy(p, tx->outputs[i].script, tx->outputs[i].script_len); p += tx->outputs[i].script_len;
+    }
+    SER_ROOM(9); p += varint(n_items, p);
+    for (int i = 0; i < n_items; i++) {
+        SER_ROOM(9 + item_lens[i]);
+        p += varint(item_lens[i], p); memcpy(p, items[i], item_lens[i]); p += item_lens[i];
+    }
+    SER_ROOM(4); put_u32le(p, tx->locktime); p += 4;
+#undef SER_ROOM
     return (size_t)(p - out);
 }
 void pqsb_tx_txid(const pqsb_tx *tx, uint8_t out[32]) {
@@ -824,8 +843,19 @@ int pqsb_model_run(const uint8_t *script, size_t script_len,
     static uint8_t stack_buf[1000][520];
     static size_t stack_len[1000];
     int sp = 0;
+    /* Every push below must check the stack bound FIRST: the old code
+     * checked `sp > 1000` only after the push branch, so a push at a
+     * full stack wrote past stack_buf (a 520 KB static) and crashed
+     * the process. A real PQSB script peaks at ~131 items, so this
+     * never fires on a valid spend — but a malformed witness or a
+     * future script shape must fail cleanly with "over 1000 stack
+     * items", never corrupt memory. */
+#define MODEL_PUSH_GUARD() do { \
+        if (sp >= 1000) { snprintf(why, why_len, "over 1000 stack items"); return 0; } \
+    } while (0)
     for (int i = 0; i < stack_n; i++) {
         if (stack_lens[i] > 520) { snprintf(why, why_len, "stack item over 520 bytes"); return 0; }
+        MODEL_PUSH_GUARD();
         memcpy(stack_buf[sp], stack_in[i], stack_lens[i]); stack_len[sp] = stack_lens[i]; sp++;
     }
     size_t at = 0, begin = 0; int ops = 0;
@@ -837,20 +867,20 @@ int pqsb_model_run(const uint8_t *script, size_t script_len,
         size_t vlen = 0; const uint8_t *val = push_value(script + here, ilen, op, &vlen);
         if (val) {
             if (vlen > 520) { snprintf(why, why_len, "push over 520 bytes"); return 0; }
+            MODEL_PUSH_GUARD();
             memcpy(stack_buf[sp], val, vlen); stack_len[sp] = vlen; sp++;
             continue;
         }
-        if (sp > 1000) { snprintf(why, why_len, "over 1000 stack items"); return 0; }
         switch (op) {
         case 0x75: /* DROP */ if (!sp) goto stack_out; sp--; break;
         case 0x6d: /* 2DROP */ if (sp < 2) goto stack_out; sp -= 2; break;
-        case 0x76: /* DUP */ if (!sp) goto stack_out; memcpy(stack_buf[sp], stack_buf[sp-1], stack_len[sp-1]); stack_len[sp] = stack_len[sp-1]; sp++; break;
-        case 0x78: /* OVER */ if (sp < 2) goto stack_out; memcpy(stack_buf[sp], stack_buf[sp-2], stack_len[sp-2]); stack_len[sp] = stack_len[sp-2]; sp++; break;
+        case 0x76: /* DUP */ if (!sp) goto stack_out; MODEL_PUSH_GUARD(); memcpy(stack_buf[sp], stack_buf[sp-1], stack_len[sp-1]); stack_len[sp] = stack_len[sp-1]; sp++; break;
+        case 0x78: /* OVER */ if (sp < 2) goto stack_out; MODEL_PUSH_GUARD(); memcpy(stack_buf[sp], stack_buf[sp-2], stack_len[sp-2]); stack_len[sp] = stack_len[sp-2]; sp++; break;
         case 0x79: case 0x7a: { /* PICK / ROLL */
             if (!sp) goto stack_out;
             int64_t n; decode_num(stack_buf[sp-1], stack_len[sp-1], &n); sp--;
             if (n < 0 || n >= sp) { snprintf(why, why_len, "PICK/ROLL out of range at byte %zu", here); return 0; }
-            if (op == 0x79) { memcpy(stack_buf[sp], stack_buf[sp-1-n], stack_len[sp-1-n]); stack_len[sp] = stack_len[sp-1-n]; sp++; }
+            if (op == 0x79) { MODEL_PUSH_GUARD(); memcpy(stack_buf[sp], stack_buf[sp-1-n], stack_len[sp-1-n]); stack_len[sp] = stack_len[sp-1-n]; sp++; }
             else { uint8_t tmp[520]; size_t tl = stack_len[sp-1-n]; memcpy(tmp, stack_buf[sp-1-n], tl);
                    for (int64_t k = 0; k < n; k++) {
                        memcpy(stack_buf[sp-1-n+k], stack_buf[sp-n+k], stack_len[sp-n+k]);
@@ -861,6 +891,7 @@ int pqsb_model_run(const uint8_t *script, size_t script_len,
         case 0x82: { /* SIZE */
             if (!sp) goto stack_out;
             uint8_t nb[8]; size_t nl = push_num_bytes((int64_t)stack_len[sp-1], nb);
+            MODEL_PUSH_GUARD();
             memcpy(stack_buf[sp], nb, nl); stack_len[sp] = nl; sp++; break; }
         case 0x88: { /* EQUALVERIFY */
             if (sp < 2) goto stack_out;
@@ -871,6 +902,7 @@ int pqsb_model_run(const uint8_t *script, size_t script_len,
             if (sp < 2) goto stack_out;
             int64_t a, b; decode_num(stack_buf[sp-2], stack_len[sp-2], &a); decode_num(stack_buf[sp-1], stack_len[sp-1], &b);
             sp -= 2; uint8_t nb[8]; size_t nl = push_num_bytes(a + b, nb);
+            MODEL_PUSH_GUARD();
             memcpy(stack_buf[sp], nb, nl); stack_len[sp] = nl; sp++; break; }
         case 0xa9: { /* HASH160 */
             if (!sp) goto stack_out;
@@ -903,6 +935,7 @@ int pqsb_model_run(const uint8_t *script, size_t script_len,
             if (op == 0xad) {
                 if (!ok) { snprintf(why, why_len, "OP_CHECKSIGVERIFY at byte %zu", here); return 0; }
             } else {
+                MODEL_PUSH_GUARD();
                 stack_buf[sp][0] = ok ? 1 : 0; stack_len[sp] = ok ? 1 : 0; sp++;
             }
             break; }

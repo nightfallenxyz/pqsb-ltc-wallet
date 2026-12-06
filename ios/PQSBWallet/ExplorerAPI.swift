@@ -239,7 +239,14 @@ enum ExplorerAPI {
         preimage.append(contentsOf: encodeVarInt(vinCount))
         for _ in 0..<vinCount {
             guard let prevTxid = readBytes(32), let vout = readBytes(4),
-                  let scriptLen = readVarInt(), let script = readBytes(Int(scriptLen)),
+                  let scriptLen = readVarInt(),
+                  // A varint can in theory encode a value over
+                  // Int.max; converting it with Int() would trap and
+                  // crash the app. Bound it first — a length that
+                  // cannot fit in the remaining bytes is not a
+                  // transaction anyway.
+                  scriptLen <= UInt64(raw.count),
+                  let script = readBytes(Int(scriptLen)),
                   let sequence = readBytes(4) else { return nil }
             preimage.append(prevTxid)
             preimage.append(vout)
@@ -252,7 +259,9 @@ enum ExplorerAPI {
         preimage.append(contentsOf: encodeVarInt(voutCount))
         for _ in 0..<voutCount {
             guard let value = readBytes(8),
-                  let scriptLen = readVarInt(), let script = readBytes(Int(scriptLen)) else { return nil }
+                  let scriptLen = readVarInt(),
+                  scriptLen <= UInt64(raw.count),
+                  let script = readBytes(Int(scriptLen)) else { return nil }
             preimage.append(value)
             preimage.append(contentsOf: encodeVarInt(scriptLen))
             preimage.append(script)
@@ -262,7 +271,9 @@ enum ExplorerAPI {
             for _ in 0..<vinCount {
                 guard let itemCount = readVarInt() else { return nil }
                 for _ in 0..<itemCount {
-                    guard let len = readVarInt(), readBytes(Int(len)) != nil else { return nil }
+                    guard let len = readVarInt(),
+                          len <= UInt64(raw.count),
+                          readBytes(Int(len)) != nil else { return nil }
                 }
             }
         }

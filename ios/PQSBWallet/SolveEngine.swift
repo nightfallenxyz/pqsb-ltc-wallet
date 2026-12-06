@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// Runs the local PQSB solve for one spend, in chunks, on a background
 /// thread — the phone solves the puzzle itself; nothing is sent anywhere
@@ -99,8 +100,26 @@ final class SolveEngine: ObservableObject {
     /// level 80 usually needs several: one sequence is 2^29 tries
     /// against ~2^32 expected.
     @Published var currentSequence: UInt32 = 1
+    /// True when this solve resumed from a saved offset — i.e. a
+    /// previous attempt at the same send was interrupted (app killed,
+    /// phone locked, solve cancelled). Shown in the UI so the user
+    /// knows the solve picked up where it stopped instead of
+    /// starting over.
+    @Published var resumedSolve = false
+    /// True while a found solution is being signed and checked on a
+    /// background thread. The UI shows "Signing…" during it; the app
+    /// used to freeze here for ~3 s because signing ran on the main
+    /// thread.
+    @Published var signing = false
 
     private var cancelRequested = false
+    /// Background-task assertion held while a solve runs, so a brief
+    /// backgrounding (phone locked, user switches apps) does not
+    /// suspend the app mid-sign. iOS still only grants ~30 s in the
+    /// background; a longer interruption suspends the solve, and the
+    /// saved resume offset picks it up on retry. Never 0 while a
+    /// solve is running.
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
     static let chunkTries: UInt64 = 16_000_000
     /// Most sequences the engine will try before giving up (64 x 2^29
@@ -112,8 +131,42 @@ final class SolveEngine: ObservableObject {
         return min(1, Double(searched) / Double(total))
     }
 
+    /// Solver worker threads. Capped at 4 even on 6-core phones:
+    /// 6+ solver threads at 100% CPU plus a main-thread sign left
+    /// the phone thermally throttled with no headroom for the UI,
+    /// and iOS is quicker to jetsam-kill a hot app running flat out
+    /// on every core. 4 threads is what the host tests use, and the
+    /// solve is still minutes-long either way.
     var threads: Int {
-        max(1, min(8, ProcessInfo.processInfo.processorCount))
+        max(1, min(4, ProcessInfo.processInfo.processorCount))
+    }
+
+    /// Hold a background-task assertion and keep the screen awake
+    /// for the duration of a solve. A minutes-long solve is exactly
+    /// when the phone would otherwise lock and suspend the app
+    /// mid-sign; the assertion covers a brief backgrounding and the
+    /// idle timer covers the foreground. Both are released by
+    /// endSolveAssertion() on every exit path (see the defer in
+    /// solveAndSignSequences).
+    private func beginSolveAssertion() {
+        UIApplication.shared.isIdleTimerDisabled = true
+        guard backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "PQSB solve") { [weak self] in
+            // Background time expired: stop cleanly at the next chunk
+            // boundary instead of being killed mid-sign. The resume
+            // offset is saved after every chunk, so the send retries
+            // from where it stopped.
+            self?.cancelRequested = true
+            self?.endSolveAssertion()
+        }
+    }
+
+    private func endSolveAssertion() {
+        UIApplication.shared.isIdleTimerDisabled = false
+        if backgroundTask != .invalid {
+            UIApplication.shared.endBackgroundTask(backgroundTask)
+            backgroundTask = .invalid
+        }
     }
 
     func cancel() {
@@ -172,8 +225,17 @@ final class SolveEngine: ObservableObject {
     func solveAndSignSequences(templateKey: String, jobBuilder: @escaping (UInt32) -> Data?,
                                sign: @escaping (UInt32, UInt32) -> SignOutcome) async -> Result<String, SolveFailure> {
         cancelRequested = false
+        resumedSolve = false
+        signing = false
         state = .solving
         elapsed = 0
+        // Keep the phone awake and hold background time for the
+        // solve; released on every exit path by the defer below.
+        // A minutes-long solve is when the phone would otherwise
+        // lock and suspend the app mid-sign — the Dec 6 crash
+        // report was a freeze then a kill right at solve completion.
+        beginSolveAssertion()
+        defer { endSolveAssertion() }
         let start = Date()
         let resume = loadResume(templateKey: templateKey)
         var sequence = resume?.sequence ?? 1
@@ -181,6 +243,7 @@ final class SolveEngine: ObservableObject {
         if resume != nil {
             searched = from
             currentSequence = sequence
+            resumedSolve = true
         } else {
             searched = 0
             currentSequence = 1
@@ -222,10 +285,33 @@ final class SolveEngine: ObservableObject {
                     state = .cancelled
                     return .failure(.cancelled)
                 }
+                // Never hand the solver an offset at or past the end
+                // of the search space: the vendored solver kills the
+                // whole process (exit) on that input instead of
+                // returning an error. A bad offset here means the
+                // searched accounting drifted — fail cleanly and let
+                // the user retry instead of dying.
+                guard from < total else {
+                    sequenceDone = true
+                    break
+                }
                 let result = await runChunk(jobPath: jobPath, from: from, outPath: outPath, errPath: errPath)
                 guard result.rc == 0 else {
                     clearResume(templateKey: templateKey)
                     let msg = "The solver stopped with an error. The job file was validated before the run; try again."
+                    state = .failed(msg)
+                    return .failure(.message(msg))
+                }
+                // The searched count comes from parsing the solver's
+                // stdout. If it is ever nonsense (more than this
+                // chunk could have searched, or a HIT with no
+                // searched count), do not advance the offset with it:
+                // a wrong offset can send the next chunk past the
+                // end of the search space, where the solver exits
+                // the process instead of failing.
+                guard result.searched <= SolveEngine.chunkTries else {
+                    clearResume(templateKey: templateKey)
+                    let msg = "The solver reported an impossible progress count. Nothing was broadcast; the vault is still funded. Try the send again."
                     state = .failed(msg)
                     return .failure(.message(msg))
                 }
@@ -234,7 +320,21 @@ final class SolveEngine: ObservableObject {
                 await self.updateProgress(searched: from, seconds: result.seconds, errPath: errPath, start: start)
                 if result.hits > 0 {
                     let locktime = result.hit_locktime
-                    switch sign(sequence, locktime) {
+                    // A HIT outside the job's locktime range is not
+                    // a solution — it is a corrupt solver result.
+                    // Signing at it would build a spend for a
+                    // locktime the job never searched.
+                    guard locktime >= PQSBC.jobStart,
+                          UInt64(locktime) < UInt64(PQSBC.jobStart) + total else {
+                        clearResume(templateKey: templateKey)
+                        let msg = "The solver reported a locktime outside the search range. The vault is still funded — try the send again."
+                        state = .failed(msg)
+                        return .failure(.message(msg))
+                    }
+                    signing = true
+                    let outcome = await runSign(sign: sign, sequence: sequence, locktime: locktime)
+                    signing = false
+                    switch outcome {
                     case .signed(let rawHex):
                         clearResume(templateKey: templateKey)
                         state = .done(locktime: locktime, rawTxHex: rawHex)
@@ -283,6 +383,31 @@ final class SolveEngine: ObservableObject {
         let msg = "The whole search range (\(Self.maxSequences) sequences) was tried without a solution that passes verification. The vault is still funded — try a new vault."
         state = .failed(msg)
         return .failure(.message(msg))
+    }
+
+    /// Sign a spend at a solver HIT, OFF the main thread.
+    ///
+    /// Signing runs try_tx (the full pin/arrangement search), the
+    /// witness build, and the C model check — seconds of CPU on the
+    /// phone. It used to run on the main actor, so the whole UI
+    /// froze for ~3 s at exactly the moment a solve completed — the
+    /// freeze Ash reported right before the Dec 6 crash, when the
+    /// app died instead of showing the Sent screen. A main-thread
+    /// stall that long also leaves the app with no way to cancel and
+    /// invites the system (or the user) to kill it. Signing now runs
+    /// on a background queue like the solver chunks, and the UI
+    /// stays live (with a "Signing…" state) until it returns.
+    /// Only one sign runs at a time, and the solver threads have all
+    /// joined before it starts, so the C core's process-global
+    /// statics (assign-search state, model stack) are never touched
+    /// concurrently.
+    private func runSign(sign: @escaping (UInt32, UInt32) -> SignOutcome,
+                         sequence: UInt32, locktime: UInt32) async -> SignOutcome {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: sign(sequence, locktime))
+            }
+        }
     }
 
     /// One solver chunk on a background thread (the C call blocks).

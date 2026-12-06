@@ -642,11 +642,16 @@ struct SendView: View {
 
     private var solvingView: some View {
         Group {
-            Text("Solving the PQSB puzzle on this phone")
+            Text(solver.signing ? "Signing the solution…" : "Solving the PQSB puzzle on this phone")
                 .font(.headline)
             Text("Vault \(currentVaultIndex) of \(totalVaults) • sequence \(solver.currentSequence)")
                 .font(.callout)
                 .foregroundColor(.secondary)
+            if solver.resumedSolve {
+                Text("Resumed from where the last attempt stopped — the app was interrupted during this send, so the solve picked up instead of starting over.")
+                    .font(.callout)
+                    .foregroundColor(.secondary)
+            }
             ProgressView(value: solver.progress)
             Text("\(solver.searched.formatted()) / \(solver.total.formatted()) tries in this sequence")
                 .font(.callout)
@@ -785,6 +790,20 @@ struct SendView: View {
             case .ok:
                 break
             case .changed:
+                // The funding is gone. Before calling it changed,
+                // check whether it was spent by this wallet's own
+                // send: if a previous attempt crashed AFTER the
+                // broadcast but BEFORE the spend was recorded, the
+                // transaction is already out — record it as sent and
+                // move on instead of failing, and never solve (or
+                // broadcast) a second spend of the same vault. The
+                // change vault from that attempt carries the pending
+                // txid and is reconciled by the refresh at the end.
+                if let txid = await alreadyBroadcastTxid(vault: vault) {
+                    recordBroadcast(vault: vault, changeVault: nil, alloc: alloc, txid: txid, index: index)
+                    sentResults.append(SentResult(txid: txid, amount: alloc.destAmount))
+                    continue
+                }
                 await model.refreshBalances()
                 failedMessage = "Vault \(index + 1) of \(plan.count): its funding changed — balances were refreshed. Retry the send; the vaults before it, if any, already went out."
                 phase = .failed
@@ -897,6 +916,17 @@ struct SendView: View {
                 case .ok:
                     break
                 case .changed:
+                    // Same crash-after-broadcast check as before the
+                    // solve, but here the change vault for THIS
+                    // attempt already carries the pending txid: if
+                    // the spend went out, record it with that change
+                    // vault instead of failing.
+                    if let txid = await alreadyBroadcastTxid(vault: vault) {
+                        recordBroadcast(vault: vault, changeVault: changeVault, alloc: alloc, txid: txid, index: index)
+                        sentResults.append(SentResult(txid: txid, amount: alloc.destAmount))
+                        phase = .solving
+                        continue
+                    }
                     if let changeVault { model.discardUnfundedVault(changeVault.id) }
                     await model.refreshBalances()
                     failedMessage = "Vault \(index + 1) of \(plan.count): its funding changed during the solve — balances were refreshed. Nothing was broadcast for this vault; retry the send."
@@ -962,6 +992,21 @@ struct SendView: View {
         resultMessage = "Sent \(LTC.format(totalSent)) in \(sentResults.count) PQSB transaction\(sentResults.count == 1 ? "" : "s"). Change, if any, is in fresh vaults."
         phase = .done
         Task { await model.refreshBalances() }
+    }
+
+    /// If this vault's funding UTXO is already spent, return the
+    /// spending transaction's id — the spend already went out. Used
+    /// when the funding check says "changed": a previous attempt
+    /// may have crashed after broadcast but before the spend was
+    /// recorded (the Dec 6 crash: freeze at solve completion, app
+    /// gone, no Sent screen). Returning the txid lets the caller
+    /// record the send as a success instead of failing — or solving
+    /// and broadcasting a second spend of the same vault, which
+    /// would conflict with the one already out. Nil when the UTXO
+    /// is still unspent or the explorer cannot be reached.
+    private func alreadyBroadcastTxid(vault: Vault) async -> String? {
+        guard let txid = vault.fundingTxid, let vout = vault.fundingVout else { return nil }
+        return await model.checkSpendBroadcast(fundingTxid: txid, fundingVout: vout, network: vault.network)
     }
 
     /// Record a broadcast spend: retire the spent vault, fund the
