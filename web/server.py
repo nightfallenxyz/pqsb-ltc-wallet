@@ -100,19 +100,13 @@ def api_token() -> str:
     return hashlib.sha256(b"pqsb-api-token-v1:" + password.encode()).hexdigest()
 
 
-def explorer_get(network: str, path: str, timeout: int = 20):
-    base = LITECOINSPACE.get(network, LITECOINSPACE["main"])
-    req = urllib.request.Request(base + path, headers=UA)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode())
-
-
-def broadcast_xchain(network: str, hex_tx: str) -> str:
-    """Broadcast via XChain encoder (curl, browser UA). Returns txid."""
+def _xchain_rpc(network: str, method: str, params: dict, timeout: int = 60):
+    """One JSON-RPC call to the XChain encoder (curl, browser UA —
+    plain urllib gets Cloudflare-blocked / dropped there too)."""
     url = XCHAIN[network]
     payload = json.dumps({"jsonrpc": "2.0", "id": 1,
-                          "method": "broadcast_tx", "params": {"tx_hex": hex_tx}})
-    r = subprocess.run(["curl", "-s", "-m", "90", "-A",
+                          "method": method, "params": params})
+    r = subprocess.run(["curl", "-s", "-m", str(timeout), "-A",
                         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
                         "-H", "Content-Type: application/json",
@@ -123,7 +117,46 @@ def broadcast_xchain(network: str, hex_tx: str) -> str:
     data = json.loads(r.stdout)
     if "error" in data:
         raise RuntimeError(f"XChain error: {data['error']}")
-    return data["result"]["txid"]
+    return data["result"]
+
+
+def explorer_get(network: str, path: str, timeout: int = 20):
+    """GET from litecoinspace. If that fails, address-UTXO lookups
+    fall back to XChain's get_utxos (normalised to litecoinspace's
+    shape): litecoinspace testnet is flaky — observed 2026-12-06
+    dropping requests entirely (25 s timeouts even via curl) while
+    mainnet and XChain answered in <1 s. The funding scan, the
+    pre-solve re-validation and the broadcast-ambiguity check all
+    depend on this, so a single-explorer outage must not brick them.
+    Other paths (tx, outspend, history) have no second source and
+    still raise."""
+    base = LITECOINSPACE.get(network, LITECOINSPACE["main"])
+    try:
+        req = urllib.request.Request(base + path, headers=UA)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except Exception as first_error:
+        m = re.fullmatch(r"/address/([^/]+)/utxo", path)
+        if not m:
+            raise
+        try:
+            data = _xchain_rpc(network, "get_utxos",
+                               {"address": m.group(1)}, timeout=60)
+        except Exception:
+            raise first_error
+        out = []
+        for u in data.get("utxos", []):
+            out.append({"txid": u["txid"], "vout": int(u["vout"]),
+                        "value": int(u["value"]),
+                        "status": {"confirmed":
+                                   int(u.get("confirmations", 0) or 0) >= 1}})
+        return out
+
+
+def broadcast_xchain(network: str, hex_tx: str) -> str:
+    """Broadcast via XChain encoder (curl, browser UA). Returns txid."""
+    return _xchain_rpc(network, "broadcast_tx", {"tx_hex": hex_tx},
+                       timeout=90)["txid"]
 
 
 def broadcast_litecoinspace(network: str, hex_tx: str) -> str:
@@ -491,6 +524,19 @@ class Handler(BaseHTTPRequestHandler):
         return bool(token) and token == api_token()
 
     def do_GET(self):
+        """Thin wrapper: any unhandled handler error becomes a
+        JSON 500 instead of a dropped connection (a wrong-password
+        vault store used to do exactly that on /api/receive)."""
+        try:
+            return self._do_GET()
+        except Exception as e:  # noqa: BLE001 - last-resort guard
+            try:
+                return self._json({"error": f"internal error: {e}"},
+                                  status=500)
+            except Exception:
+                return None
+
+    def _do_GET(self):
         path, query = self._api_path()
         if path.startswith("/api/"):
             if not self._require_auth(query):
@@ -561,6 +607,16 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"error": "not found"}, status=404)
 
     def do_POST(self):
+        try:
+            return self._do_POST()
+        except Exception as e:  # noqa: BLE001 - last-resort guard
+            try:
+                return self._json({"error": f"internal error: {e}"},
+                                  status=500)
+            except Exception:
+                return None
+
+    def _do_POST(self):
         path, query = self._api_path()
         if not path.startswith("/api/"):
             return self._json({"error": "unknown endpoint"}, status=404)

@@ -234,8 +234,12 @@ def main():
         # cancel flag is honoured before broadcast. Wait for the
         # post-solve marker so we prove the full path, not just the
         # immediate status flip.
+        # Timeout is 3600 s: owner tries are geometrically distributed
+        # (mean ~3.7B, ~7 min at ~9M tries/s), and the 2026-12-06 run
+        # drew ~1790 s on this step — an 1800 s wait expired 11 s
+        # before the solve finished. 3600 s covers ~8.5x the mean.
         t0 = time.time()
-        while time.time() - t0 < 1800:
+        while time.time() - t0 < 3600:
             job = api("GET", f"/api/jobs/{job['job_id']}")["job"]
             if job.get("cancelled_after_solve"):
                 break
@@ -257,10 +261,13 @@ def main():
         store = VaultStore(os.path.join(WALLET, "data", "vaults.json"))
         assert store.vaults[vd["vault_id"]].status == "funded", \
             store.vaults[vd["vault_id"]]
-        # No orphan change vault may survive a cancelled send.
-        assert not any(
-            v.change_of == vd["vault_id"] for v in store.vaults.values()), \
-            [v.vault_id for v in store.vaults.values()]
+        # No orphan change vault may survive a cancelled send: the
+        # change vault id recorded on the job must be gone from the
+        # store (VaultRecord has no back-reference; the job is the link).
+        change_id = job.get("change_vault_id")
+        assert change_id, job
+        assert change_id not in store.vaults, \
+            store.vaults.get(change_id)
         # Nothing was broadcast: the built txid is not in the mempool.
         assert job["spend"]["txid"] not in node.call("getrawmempool"), job
         # Vault D must still be unspent on-chain: its funding UTXO is

@@ -1,0 +1,5 @@
+# Pinned dependencies for the PC/web PQSB Litecoin wallet.
+# Install: python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+# Only cryptography is needed (AES-256-GCM vault store, core/vault_store.py);
+# the server itself is stdlib-only.
+cryptography==51.0.1

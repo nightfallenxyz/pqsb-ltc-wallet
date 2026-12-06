@@ -189,6 +189,8 @@ def main():
         # 3. Two-explorer verification.
         dest_u = wait_utxo(fund_addr, 50_000)
         log(destination_utxo=dest_u)
+        sys.path.insert(0, WALLET)
+        from core.wallet_core import VaultStore
         store = VaultStore(os.path.join(WALLET, "data", "vaults.json"))
         change_addr = store.vaults[change_vault_id].address
         change_u = wait_utxo(change_addr, 48_000)
