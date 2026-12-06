@@ -459,9 +459,12 @@ enum PQSBC {
     /// 0 = signed, -1 = bad arguments (including a fee other than
     /// 2,000), -2 = no solution exists at this locktime (the solver's
     /// HIT did not pass try_tx — pins unmet or arrangements over the
-    /// cutoff), -3 = the built witness failed the C model. Only -2
-    /// means "skip this HIT and keep searching"; -1 and -3 mean the
-    /// spend template itself is wrong and resuming will not help.
+    /// cutoff), -3 = the built witness failed the C model. -2 and -3
+    /// both mean "skip this HIT and keep searching" (see SignOutcome:
+    /// -3 resumes past the HIT with its own cap, because a model
+    /// failure is usually one locktime's witness, not the template);
+    /// only -1 means the spend template itself is wrong and resuming
+    /// will not help.
     /// `limits` is the vault's effectiveLimits. See SignOutcome in
     /// SolveEngine.swift.
     static func signSpendDetailed(secret: Data, fundingTxid: Data, fundingVout: UInt32, fundingAmount: Int64,

@@ -75,8 +75,17 @@ enum SignOutcome {
     /// unmet, or arrangements over the cutoff). Skip it and resume the
     /// search just past this locktime.
     case badHit
+    /// The HIT passed try_tx but the built witness failed the C model
+    /// check (or the serialised spend did not fit). This is usually a
+    /// per-HIT problem — one locktime's witness — so the search
+    /// resumes just past it like a bad HIT. It has its own tight cap
+    /// (see maxModelFailures): repeated model failures mean the spend
+    /// template itself is broken, and the send must stop with the bug
+    /// message instead of burning the whole search on HITs that will
+    /// never sign.
+    case modelFailed
     /// Signing failed for a reason that resuming will not fix (bad
-    /// arguments, or the built witness failing the C model). Terminal.
+    /// arguments). Terminal.
     case failed(String)
 }
 
@@ -191,6 +200,11 @@ final class SolveEngine: ObservableObject {
     /// with the spend template itself, not with one locktime, and the
     /// app must say so instead of searching forever.
     static let maxSkippedHits = 10
+    /// Model failures (a HIT whose witness failed the C model check)
+    /// are resumed past like bad HITs, but with a much tighter cap
+    /// across the whole send: one bad witness is a per-HIT problem,
+    /// three means the template itself will not sign.
+    static let maxModelFailures = 3
 
     private static func resumeKey(_ templateKey: String) -> String {
         "pqsb-solve-resume-\(templateKey)"
@@ -240,6 +254,10 @@ final class SolveEngine: ObservableObject {
         let resume = loadResume(templateKey: templateKey)
         var sequence = resume?.sequence ?? 1
         var from: UInt64 = resume?.offset ?? 0
+        /// Model failures across the whole send (not per sequence):
+        /// a template whose witnesses keep failing the model check
+        /// must stop after a few, not burn every sequence.
+        var modelFailures = 0
         if resume != nil {
             searched = from
             currentSequence = sequence
@@ -339,13 +357,23 @@ final class SolveEngine: ObservableObject {
                         clearResume(templateKey: templateKey)
                         state = .done(locktime: locktime, rawTxHex: rawHex)
                         return .success(rawHex)
-                    case .badHit:
-                        skippedHits += 1
-                        if skippedHits >= SolveEngine.maxSkippedHits {
-                            clearResume(templateKey: templateKey)
-                            let msg = "Several solutions were found but none passed verification. The vault is still funded — try the send again."
-                            state = .failed(msg)
-                            return .failure(.message(msg))
+                    case .badHit, .modelFailed:
+                        if case .modelFailed = outcome {
+                            modelFailures += 1
+                            if modelFailures >= SolveEngine.maxModelFailures {
+                                clearResume(templateKey: templateKey)
+                                let msg = "Several solutions were found but none passed the model check. Nothing was broadcast; the vault is still funded. This is a bug — report it before retrying."
+                                state = .failed(msg)
+                                return .failure(.message(msg))
+                            }
+                        } else {
+                            skippedHits += 1
+                            if skippedHits >= SolveEngine.maxSkippedHits {
+                                clearResume(templateKey: templateKey)
+                                let msg = "Several solutions were found but none passed verification. The vault is still funded — try the send again."
+                                state = .failed(msg)
+                                return .failure(.message(msg))
+                            }
                         }
                         guard locktime >= PQSBC.jobStart else {
                             clearResume(templateKey: templateKey)

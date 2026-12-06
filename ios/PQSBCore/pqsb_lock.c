@@ -31,7 +31,11 @@ size_t pqsb_push(const uint8_t *data, size_t len, uint8_t *out) {
 }
 static size_t push_num_bytes(int64_t v, uint8_t *out) { /* encode_num */
     if (v == 0) return 0;
-    uint8_t tmp[8]; int n = 0; uint64_t a = v < 0 ? (uint64_t)(-v) : (uint64_t)v;
+    /* Nine bytes, not eight: an 8-byte magnitude whose top bit is
+     * set needs a ninth sign byte, and the old tmp[8] wrote it out
+     * of bounds. The magnitude is taken in unsigned arithmetic so
+     * INT64_MIN does not overflow negating it. */
+    uint8_t tmp[9]; int n = 0; uint64_t a = v < 0 ? 0ULL - (uint64_t)v : (uint64_t)v;
     while (a) { tmp[n++] = (uint8_t)a; a >>= 8; }
     if (tmp[n-1] & 0x80) tmp[n++] = v < 0 ? 0x80 : 0;
     else if (v < 0) tmp[n-1] |= 0x80;
@@ -40,7 +44,7 @@ static size_t push_num_bytes(int64_t v, uint8_t *out) { /* encode_num */
 size_t pqsb_push_num(int v, uint8_t *out) {
     if (v == 0) { out[0] = 0x00; return 1; }
     if (v >= 1 && v <= 16) { out[0] = (uint8_t)(0x50 + v); return 1; }
-    uint8_t nb[8]; size_t n = push_num_bytes(v, nb);
+    uint8_t nb[9]; size_t n = push_num_bytes(v, nb);
     return pqsb_push(nb, n, out);
 }
 int pqsb_separators_after(const uint8_t *script, size_t len, int *codes, int max_codes) {
@@ -48,9 +52,11 @@ int pqsb_separators_after(const uint8_t *script, size_t len, int *codes, int max
     while (i < len) {
         uint8_t o = script[i]; size_t j = i + 1;
         if (o >= 1 && o <= 0x4b) j += o;
-        else if (o == 0x4c) j += 1 + script[i+1];
-        else if (o == 0x4d) j += 2 + (script[i+1] | (script[i+2] << 8));
-        else if (o == 0x4e) j += 4 + (script[i+1] | (script[i+2]<<8) | (script[i+3]<<16) | ((uint32_t)script[i+4]<<24));
+        /* Same bounds-first rule as script_parse_next: the length
+         * bytes must be inside the script before they are read. */
+        else if (o == 0x4c) { if (i + 1 >= len) return -1; j += 1 + script[i+1]; }
+        else if (o == 0x4d) { if (i + 2 >= len) return -1; j += 2 + (script[i+1] | (script[i+2] << 8)); }
+        else if (o == 0x4e) { if (i + 4 >= len) return -1; j += 4 + (script[i+1] | (script[i+2]<<8) | (script[i+3]<<16) | ((uint32_t)script[i+4]<<24)); }
         if (j > len) return -1;
         if (o == 0xab && n < max_codes) codes[n++] = (int)j;
         i = j;
@@ -399,7 +405,7 @@ static uint32_t bech_polymod(const int *values, int n) {
     return chk;
 }
 static int bech_bits(const uint8_t *data, size_t dlen, int from, int to, int pad, uint8_t *out, size_t *olen) {
-    int acc = 0, bits = 0; size_t n = 0; int maxv = (1 << to) - 1;
+    uint32_t acc = 0; int bits = 0; size_t n = 0; int maxv = (1 << to) - 1;
     for (size_t i = 0; i < dlen; i++) {
         acc = (acc << from) | data[i]; bits += from;
         while (bits >= to) { bits -= to; out[n++] = (uint8_t)((acc >> bits) & maxv); }
@@ -712,7 +718,7 @@ int pqsb_witness(const pqsb_lock *lock, const pqsb_tx *tx, int64_t amount,
         memcpy(buf + off, lock->openings[sol_j[ii]], lock->opening_len[sol_j[ii]]);
         item_lens[n++] = lock->opening_len[sol_j[ii]]; off += lock->opening_len[sol_j[ii]];
         memcpy(buf + off, b, 33); item_lens[n++] = 33; off += 33;
-        uint8_t nb[8]; size_t nl = push_num_bytes(idx[ii], nb);
+        uint8_t nb[9]; size_t nl = push_num_bytes(idx[ii], nb);
         memcpy(buf + off, nb, nl); item_lens[n++] = nl; off += nl;
     }
     if (off + lock->script_len > buf_len || n >= max_items) return -1;
@@ -810,20 +816,43 @@ size_t pqsb_job(const pqsb_lock *lock, const pqsb_tx *tx, int64_t amount,
 /* ---- model (qsb2/model.py, BIP 143, legacy=False) ---- */
 typedef struct { const uint8_t *data; size_t len; } item_t;
 static int decode_num(const uint8_t *b, size_t len, int64_t *out) {
+    /* Script numbers are at most 9 bytes: 8 bytes of magnitude plus
+     * a sign byte (INT64_MIN is the 9-byte case). Longer items are
+     * not numbers the model can use — fail instead of shifting a
+     * 64-bit value by 8*len (undefined for len > 8) and reading
+     * garbage. A 9-byte item is only a number if its last byte is a
+     * pure sign byte (0x00/0x80) and the magnitude fits in int64.
+     * Callers must check the return and fail the run. */
     if (len == 0) { *out = 0; return 1; }
-    uint64_t v = 0; for (size_t i = 0; i < len; i++) v |= (uint64_t)b[i] << (8 * i);
-    uint64_t top = 1ULL << (8 * len - 1);
-    if (len == 8 && (v & top)) { /* sign bit in the top byte */ }
-    *out = (v & top) ? -(int64_t)(v ^ top) : (int64_t)v;
-    return 1;
+    if (len > 9) { *out = 0; return 0; }
+    uint64_t v = 0; size_t mlen = len <= 8 ? len : 8;
+    for (size_t i = 0; i < mlen; i++) v |= (uint64_t)b[i] << (8 * i);
+    if (len <= 8) {
+        uint64_t top = 1ULL << (8 * len - 1);
+        *out = (v & top) ? -(int64_t)(v ^ top) : (int64_t)v;
+        return 1;
+    }
+    /* len == 9: bytes 0..7 are the magnitude, byte 8 is the sign. */
+    if ((b[8] & 0x7f) != 0) { *out = 0; return 0; }
+    if (b[8] & 0x80) {
+        if (v > (1ULL << 63)) { *out = 0; return 0; }
+        if (v == (1ULL << 63)) { *out = INT64_MIN; return 1; }
+        *out = -(int64_t)v; return 1;
+    }
+    if (v > (uint64_t)INT64_MAX) { *out = 0; return 0; }
+    *out = (int64_t)v; return 1;
 }
 static int script_parse_next(const uint8_t *script, size_t len, size_t *pos, uint8_t *op, size_t *item_len) {
     if (*pos >= len) return 0;
     uint8_t o = script[*pos]; size_t j = *pos + 1;
     if (o >= 1 && o <= 0x4b) j += o;
-    else if (o == 0x4c) j += 1 + script[*pos + 1];
-    else if (o == 0x4d) j += 2 + (script[*pos+1] | (script[*pos+2] << 8));
-    else if (o == 0x4e) j += 4 + (script[*pos+1] | (script[*pos+2]<<8) | (script[*pos+3]<<16) | ((uint32_t)script[*pos+4]<<24));
+    /* PUSHDATA length bytes must be inside the script before they
+     * are read: the old code read script[*pos+1..4] first and only
+     * then checked j > len, so a truncated push read past the end
+     * of the script buffer. */
+    else if (o == 0x4c) { if (*pos + 1 >= len) return -1; j += 1 + script[*pos + 1]; }
+    else if (o == 0x4d) { if (*pos + 2 >= len) return -1; j += 2 + (script[*pos+1] | (script[*pos+2] << 8)); }
+    else if (o == 0x4e) { if (*pos + 4 >= len) return -1; j += 4 + (script[*pos+1] | (script[*pos+2]<<8) | (script[*pos+3]<<16) | ((uint32_t)script[*pos+4]<<24)); }
     if (j > len) return -1;
     *op = o; *item_len = j - *pos; return 1;
 }
@@ -878,7 +907,7 @@ int pqsb_model_run(const uint8_t *script, size_t script_len,
         case 0x78: /* OVER */ if (sp < 2) goto stack_out; MODEL_PUSH_GUARD(); memcpy(stack_buf[sp], stack_buf[sp-2], stack_len[sp-2]); stack_len[sp] = stack_len[sp-2]; sp++; break;
         case 0x79: case 0x7a: { /* PICK / ROLL */
             if (!sp) goto stack_out;
-            int64_t n; decode_num(stack_buf[sp-1], stack_len[sp-1], &n); sp--;
+            int64_t n; if (!decode_num(stack_buf[sp-1], stack_len[sp-1], &n)) { snprintf(why, why_len, "PICK/ROLL index is not a number at byte %zu", here); return 0; } sp--;
             if (n < 0 || n >= sp) { snprintf(why, why_len, "PICK/ROLL out of range at byte %zu", here); return 0; }
             if (op == 0x79) { MODEL_PUSH_GUARD(); memcpy(stack_buf[sp], stack_buf[sp-1-n], stack_len[sp-1-n]); stack_len[sp] = stack_len[sp-1-n]; sp++; }
             else { uint8_t tmp[520]; size_t tl = stack_len[sp-1-n]; memcpy(tmp, stack_buf[sp-1-n], tl);
@@ -890,7 +919,7 @@ int pqsb_model_run(const uint8_t *script, size_t script_len,
             break; }
         case 0x82: { /* SIZE */
             if (!sp) goto stack_out;
-            uint8_t nb[8]; size_t nl = push_num_bytes((int64_t)stack_len[sp-1], nb);
+            uint8_t nb[9]; size_t nl = push_num_bytes((int64_t)stack_len[sp-1], nb);
             MODEL_PUSH_GUARD();
             memcpy(stack_buf[sp], nb, nl); stack_len[sp] = nl; sp++; break; }
         case 0x88: { /* EQUALVERIFY */
@@ -900,8 +929,12 @@ int pqsb_model_run(const uint8_t *script, size_t script_len,
             sp -= 2; break; }
         case 0x93: { /* ADD */
             if (sp < 2) goto stack_out;
-            int64_t a, b; decode_num(stack_buf[sp-2], stack_len[sp-2], &a); decode_num(stack_buf[sp-1], stack_len[sp-1], &b);
-            sp -= 2; uint8_t nb[8]; size_t nl = push_num_bytes(a + b, nb);
+            int64_t a, b; if (!decode_num(stack_buf[sp-2], stack_len[sp-2], &a) || !decode_num(stack_buf[sp-1], stack_len[sp-1], &b)) { snprintf(why, why_len, "ADD operand is not a number at byte %zu", here); return 0; }
+            /* a + b can overflow int64 (both operands are decoded
+             * from up to 8-byte stack items): fail the run instead
+             * of invoking signed-overflow UB and pushing garbage. */
+            if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) { snprintf(why, why_len, "ADD overflow at byte %zu", here); return 0; }
+            sp -= 2; uint8_t nb[9]; size_t nl = push_num_bytes(a + b, nb);
             MODEL_PUSH_GUARD();
             memcpy(stack_buf[sp], nb, nl); stack_len[sp] = nl; sp++; break; }
         case 0xa9: { /* HASH160 */
@@ -947,7 +980,7 @@ int pqsb_model_run(const uint8_t *script, size_t script_len,
         snprintf(why, why_len, "the stack ran out"); return 0;
     }
     if (!sp) { snprintf(why, why_len, "false at the end"); return 0; }
-    int64_t top; decode_num(stack_buf[sp-1], stack_len[sp-1], &top);
+    int64_t top; if (!decode_num(stack_buf[sp-1], stack_len[sp-1], &top)) { snprintf(why, why_len, "final stack item is not a number"); return 0; }
     if (top == 0) { snprintf(why, why_len, "false at the end"); return 0; }
     if (sp != 1) { snprintf(why, why_len, "more than one item left"); return 0; }
     snprintf(why, why_len, "accepted");

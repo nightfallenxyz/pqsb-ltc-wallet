@@ -863,7 +863,15 @@ struct SendView: View {
                     // and keep searching; see SignOutcome.
                     return .badHit
                 case -3:
-                    return .failed("A solution was found, but the built spend failed the model check. Nothing was broadcast; the vault is still funded. This is a bug, not a bad locktime — report it before retrying.")
+                    // The HIT passed try_tx but the built witness
+                    // failed the C model check (or the serialised
+                    // spend did not fit). Usually a per-HIT problem
+                    // — one locktime's witness — so skip it and keep
+                    // searching past it; the engine stops the send
+                    // after a few model failures if the template
+                    // itself will not sign. Nothing was broadcast;
+                    // the vault is still funded.
+                    return .modelFailed
                 default:
                     return .failed("Signing failed (error \(rc)). Nothing was broadcast; the vault is still funded.")
                 }
