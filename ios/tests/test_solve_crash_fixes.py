@@ -66,8 +66,9 @@ cv = src("PQSBWallet/ContentView.swift")
 check("alreadyBroadcastTxid" in cv, "ContentView has the already-broadcast check")
 check(cv.count("alreadyBroadcastTxid(vault: vault)") >= 2,
       "already-broadcast check runs at both funding validations (pre-solve and post-solve)")
-check("recordBroadcast(vault: vault, changeVault: nil" in cv,
-      "pre-solve already-broadcast path records the spend instead of failing")
+check("changeVaultForSpend(txid: txid" in cv
+      and "recordBroadcast(vault: vault, changeVault: recoveredChange" in cv,
+      "pre-solve already-broadcast path finds the earlier attempt's change vault and records the spend with it (never nil)")
 check("recordBroadcast(vault: vault, changeVault: changeVault" in cv,
       "post-solve already-broadcast path records the spend with its change vault")
 check("solver.signing" in cv, "solving view shows the signing state")

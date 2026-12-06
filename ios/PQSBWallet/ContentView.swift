@@ -800,7 +800,15 @@ struct SendView: View {
                 // change vault from that attempt carries the pending
                 // txid and is reconciled by the refresh at the end.
                 if let txid = await alreadyBroadcastTxid(vault: vault) {
-                    recordBroadcast(vault: vault, changeVault: nil, alloc: alloc, txid: txid, index: index)
+                    // The spend went out in an earlier attempt. Find
+                    // THAT attempt's change vault and fund it — do
+                    // not record the spend with no change vault, or
+                    // the change is funded on-chain with no record in
+                    // the app (spend ea7c8b1a…, Dec 6: the input vault
+                    // was recorded spent, the 4,998,000-litoshi
+                    // change vault never appeared).
+                    let recoveredChange = await changeVaultForSpend(txid: txid, destination: pendingDestination)
+                    recordBroadcast(vault: vault, changeVault: recoveredChange, alloc: alloc, txid: txid, index: index)
                     sentResults.append(SentResult(txid: txid, amount: alloc.destAmount))
                     continue
                 }
@@ -830,7 +838,11 @@ struct SendView: View {
                 changeVault = created
                 changeScript = PQSBC.script(for: created.address, network: model.network)
                 guard changeScript != nil else {
-                    if let changeVault { model.discardUnfundedVault(changeVault.id) }
+                    // The change vault stays in the store as an
+                    // unfunded vault — it is never discarded here.
+                    // Deleting unfunded change vaults is how change
+                    // was lost (Dec 6); an orphan costs nothing and
+                    // the refresh reconciles it if funds ever arrive.
                     failedMessage = "Vault \(index + 1) of \(plan.count): could not build the change address."
                     phase = .failed
                     return
@@ -878,7 +890,11 @@ struct SendView: View {
             }
             switch result {
             case .failure(let failure):
-                if let changeVault { model.discardUnfundedVault(changeVault.id) }
+                // The change vault is NEVER discarded on a solve
+                // failure: nothing was broadcast for this vault, so
+                // the vault is a harmless unfunded record — and
+                // deleting it on failure paths is what lost change
+                // vaults before. The refresh leaves it unfunded.
                 if failure == .cancelled && sentResults.isEmpty {
                     phase = .form
                     model.lastError = "Send cancelled. Nothing was broadcast."
@@ -905,11 +921,24 @@ struct SendView: View {
                 // impossible: the vault is saved as pending before the
                 // broadcast is even attempted.
                 let pendingTxid = ExplorerAPI.txid(ofRawHex: rawHex)
-                if let changeVault, let pendingTxid,
-                   let idx = model.store.vaults.firstIndex(where: { $0.id == changeVault.id }) {
-                    model.store.vaults[idx].pendingFundingTxid = pendingTxid
-                    model.store.vaults[idx].pendingParentTxid = fundingTxidHex
-                    model.store.vaults[idx].pendingParentVout = fundingVout
+                if let changeVault, let pendingTxid {
+                    if let idx = model.store.vaults.firstIndex(where: { $0.id == changeVault.id }) {
+                        model.store.vaults[idx].pendingFundingTxid = pendingTxid
+                        model.store.vaults[idx].pendingParentTxid = fundingTxidHex
+                        model.store.vaults[idx].pendingParentVout = fundingVout
+                    } else {
+                        // The change vault record is missing from the
+                        // store (a refresh replaced the vault list, or
+                        // an earlier save was lost). Re-append it from
+                        // the local copy — it carries its encrypted
+                        // secret — rather than letting the funding
+                        // txid point at a vault that does not exist.
+                        var restored = changeVault
+                        restored.pendingFundingTxid = pendingTxid
+                        restored.pendingParentTxid = fundingTxidHex
+                        restored.pendingParentVout = fundingVout
+                        model.store.vaults.append(restored)
+                    }
                     model.saveStore()
                 }
                 // Post-solve re-validation (TOCTOU): the funding UTXO
@@ -935,13 +964,18 @@ struct SendView: View {
                         phase = .solving
                         continue
                     }
-                    if let changeVault { model.discardUnfundedVault(changeVault.id) }
+                    // The change vault is kept (pending): its signed
+                    // spend was never broadcast, so the vault is an
+                    // unfunded record — never discarded. The refresh
+                    // clears its pending flag because the parent UTXO
+                    // is now spent by another transaction.
                     await model.refreshBalances()
                     failedMessage = "Vault \(index + 1) of \(plan.count): its funding changed during the solve — balances were refreshed. Nothing was broadcast for this vault; retry the send."
                     phase = .failed
                     return
                 case .unreachable:
-                    if let changeVault { model.discardUnfundedVault(changeVault.id) }
+                    // Nothing was broadcast; the change vault stays
+                    // as a pending/unfunded record, never discarded.
                     failedMessage = "Vault \(index + 1) of \(plan.count): the explorer could not be reached after the solve, so the funding could not be re-checked. Nothing was broadcast for this vault — check your connection and retry."
                     phase = .failed
                     return
@@ -1017,6 +1051,33 @@ struct SendView: View {
         return await model.checkSpendBroadcast(fundingTxid: txid, fundingVout: vout, network: vault.network)
     }
 
+    /// Find the change vault for a spend that already went out in an
+    /// earlier attempt. First by pending txid (the change vault that
+    /// attempt created carries it), then by matching the spend's
+    /// P2WSH outputs against vault addresses. Returns nil only when
+    /// no record of the change vault exists in the store at all — in
+    /// which case recordBroadcast still records the spend, and the
+    /// refresh's reconcileSpendOutputs flags the unclaimed change
+    /// output as unrecovered change.
+    private func changeVaultForSpend(txid: String, destination: String) async -> Vault? {
+        if let v = model.store.vaults.first(where: { $0.pendingFundingTxid == txid }) { return v }
+        let tx: ExplorerAPI.TxInfo?
+        do {
+            tx = try await ExplorerAPI.fetchTx(txid: txid, network: model.network)
+        } catch {
+            return nil
+        }
+        guard let tx = tx else { return nil }
+        for vout in tx.vout {
+            guard vout.scriptpubkey_type == "v0_p2wsh",
+                  let address = vout.scriptpubkey_address,
+                  address != destination,
+                  let v = model.store.vaults.first(where: { $0.address == address }) else { continue }
+            return v
+        }
+        return nil
+    }
+
     /// Record a broadcast spend: retire the spent vault, fund the
     /// change vault from the spend's change output, add history.
     /// Called both on a clean broadcast return and when the outspend
@@ -1029,22 +1090,42 @@ struct SendView: View {
             model.store.vaults[idx].spendTxid = txid
             model.store.vaults[idx].fundingAmount = 0
         }
-        if let changeVault, let idx = model.store.vaults.firstIndex(where: { $0.id == changeVault.id }) {
-            model.store.vaults[idx].fundingTxid = txid
-            model.store.vaults[idx].fundingVout = 1
-            model.store.vaults[idx].fundingAmount = alloc.changeAmount
-            model.store.vaults[idx].isChange = true
-            model.store.vaults[idx].fundingConfirmed = false
-            model.store.vaults[idx].confirmedAmount = 0
-            model.store.vaults[idx].unconfirmedAmount = alloc.changeAmount
-            // The spend is now on-chain: the pending flag has done its
-            // job and is cleared. (vout 1 is the change output in this
-            // construction — dest is vout 0 — verified against the real
-            // spends; the refresh reconciliation matches by address
-            // and would correct this if it were ever wrong.)
-            model.store.vaults[idx].pendingFundingTxid = nil
-            model.store.vaults[idx].pendingParentTxid = nil
-            model.store.vaults[idx].pendingParentVout = nil
+        if let changeVault {
+            if let idx = model.store.vaults.firstIndex(where: { $0.id == changeVault.id }) {
+                model.store.vaults[idx].fundingTxid = txid
+                model.store.vaults[idx].fundingVout = 1
+                model.store.vaults[idx].fundingAmount = alloc.changeAmount
+                model.store.vaults[idx].isChange = true
+                model.store.vaults[idx].fundingConfirmed = false
+                model.store.vaults[idx].confirmedAmount = 0
+                model.store.vaults[idx].unconfirmedAmount = alloc.changeAmount
+                // The spend is now on-chain: the pending flag has done its
+                // job and is cleared. (vout 1 is the change output in this
+                // construction — dest is vout 0 — verified against the real
+                // spends; the refresh reconciliation matches by address
+                // and would correct this if it were ever wrong.)
+                model.store.vaults[idx].pendingFundingTxid = nil
+                model.store.vaults[idx].pendingParentTxid = nil
+                model.store.vaults[idx].pendingParentVout = nil
+            } else {
+                // The change vault record is not in the store. Do NOT
+                // silently skip it — that is how a change vault ends
+                // up funded on-chain with no record in the app (spend
+                // ea7c8b1a…, Dec 6). Re-append it from the local copy,
+                // funded, with its encrypted secret.
+                var restored = changeVault
+                restored.fundingTxid = txid
+                restored.fundingVout = 1
+                restored.fundingAmount = alloc.changeAmount
+                restored.isChange = true
+                restored.fundingConfirmed = false
+                restored.confirmedAmount = 0
+                restored.unconfirmedAmount = alloc.changeAmount
+                restored.pendingFundingTxid = nil
+                restored.pendingParentTxid = nil
+                restored.pendingParentVout = nil
+                model.store.vaults.append(restored)
+            }
         }
         model.store.history.append(HistoryEntry(id: UUID(), date: Date(), kind: "send", txid: txid,
                                                 amountLitoshis: alloc.destAmount,

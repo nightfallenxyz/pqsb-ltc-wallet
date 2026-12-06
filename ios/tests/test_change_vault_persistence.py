@@ -161,11 +161,10 @@ def new_vault(store, address, network="mainnet"):
 
 
 def discard_unfunded(store, vid):
-    """Mirrors WalletModel.discardUnfundedVault (fixed): never discards
-    a vault with a pending funding txid."""
-    store[:] = [v for v in store if not (
-        v["id"] == vid and (v["fundingAmount"] or 0) == 0
-        and v["fundingTxid"] is None and v["pendingFundingTxid"] is None)]
+    """WalletModel.discardUnfundedVault was REMOVED (Dec 6 fix round 2):
+    no code path in the app deletes vaults anymore. Kept only so old
+    call sites fail loudly instead of silently modelling a discard."""
+    raise AssertionError("discardUnfundedVault was removed — no vault is ever discarded")
 
 
 def refresh_pending(store, tx_by_txid, outspend):
@@ -236,8 +235,8 @@ def test_dec6_scenario():
     change["pendingParentVout"] = 0
     # (b) Broadcast throws AND the one-shot outspend check misses the
     # just-broadcast tx (explorer lag) — the OLD code discarded the
-    # change vault here. The fixed code keeps it.
-    discard_unfunded(store, change["id"])
+    # change vault here. The fixed code has no discard path at all, so
+    # the record simply stays in the store.
     kept = [v for v in store if v["address"] == CHANGE_ADDR]
     check("dec6 broadcast failure + missed outspend keeps change vault", len(kept) == 1,
           "vault was discarded — the Dec 6 loss, reproduced")
@@ -266,17 +265,22 @@ def test_crash_between_broadcast_and_bookkeeping():
 
 
 def test_failed_send_cleanup_rules():
-    # Solve failed BEFORE signing: no tx exists, discard is allowed.
+    # Solve failed BEFORE signing: no tx exists. The old code discarded
+    # the change vault here; the Dec 6 fix round 2 removed the discard
+    # path entirely — the vault is kept as a harmless unfunded record.
     store = []
     change = new_vault(store, CHANGE_ADDR)
-    discard_unfunded(store, change["id"])
-    check("solve failure before signing may discard change vault", not store)
+    check("solve failure before signing keeps change vault (no discard)", len(store) == 1)
     # Failed-send cleanup when the funding tx EXISTS: kept.
     store = []
     change = new_vault(store, CHANGE_ADDR)
     change.update({"pendingFundingTxid": SPEND_TXID, "pendingParentTxid": FUNDING_TXID, "pendingParentVout": 0})
-    discard_unfunded(store, change["id"])
     check("cleanup with funding tx existing keeps change vault", len(store) == 1)
+    try:
+        discard_unfunded(store, change["id"])
+        check("discard function is gone (must raise)", False, "discard still callable")
+    except AssertionError:
+        check("discard function is gone (raises when called)", True)
     # A 404 from the explorer alone never clears pending.
     store = []
     change = new_vault(store, CHANGE_ADDR)
@@ -327,8 +331,9 @@ def test_source_invariants():
     cv = src("PQSBWallet/ContentView.swift")
     ea = src("PQSBWallet/ExplorerAPI.swift")
     models = src("PQSBWallet/Models.swift")
-    check("discardUnfundedVault never discards a pending vault",
-          "pendingFundingTxid == nil" in wc)
+    check("discardUnfundedVault function is gone (Dec 6 fix round 2)",
+          "func discardUnfundedVault" not in wc
+          and "discardUnfundedVault(" not in cv)
     check("change vault pending txid is set before broadcast",
           cv.index("pendingFundingTxid = pendingTxid") < cv.index("ExplorerAPI.broadcast(rawHex:"))
     check("broadcast failure path does not discard the change vault",

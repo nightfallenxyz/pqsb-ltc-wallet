@@ -541,6 +541,13 @@ enum BackgroundVaultManager {
     /// if there is no store yet or it cannot be read.
     static func refreshStoreFile() async -> Bool {
         guard let data = try? Data(contentsOf: storeURL) else { return false }
+        // Snapshot the file's modification date BEFORE the (slow)
+        // refresh: the foreground app writes the same file, and a
+        // background task that read it earlier must never overwrite
+        // newer state — e.g. a change vault funded by a broadcast
+        // that happened while this refresh was running. If the file
+        // changed since the read, drop this write entirely.
+        let readDate = (try? FileManager.default.attributesOfItem(atPath: storeURL.path))?[.modificationDate] as? Date
         guard var store = try? JSONDecoder().decode(WalletStore.self, from: data) else {
             // Undecodable store: back the raw file up and touch
             // nothing. A refresh must never overwrite a file it
@@ -550,6 +557,11 @@ enum BackgroundVaultManager {
         }
         store.vaults = await refreshVaults(store.vaults)
         store.lastBackgroundRefreshAt = Date()
+        if let readDate = readDate,
+           let nowDate = (try? FileManager.default.attributesOfItem(atPath: storeURL.path))?[.modificationDate] as? Date,
+           nowDate > readDate {
+            return false
+        }
         guard let out = try? JSONEncoder().encode(store) else { return false }
         try? out.write(to: storeURL, options: [.atomic])
         return true
@@ -662,10 +674,32 @@ enum BackgroundVaultManager {
                             v.pendingFundingTxid = nil
                             v.pendingParentTxid = nil
                             v.pendingParentVout = nil
+                        } else {
+                            // The spend is on-chain but none of its
+                            // outputs pays this vault: this pending
+                            // flag cannot ever be satisfied — clear it
+                            // so the vault becomes a plain unfunded
+                            // vault instead of staying pending forever.
+                            v.pendingFundingTxid = nil
+                            v.pendingParentTxid = nil
+                            v.pendingParentVout = nil
                         }
                     } else if let parentTxid = v.pendingParentTxid, let parentVout = v.pendingParentVout {
                         let parent = try? await ExplorerAPI.outspend(txid: parentTxid, vout: parentVout, network: v.network)
                         if parent?.spent == false {
+                            v.pendingFundingTxid = nil
+                            v.pendingParentTxid = nil
+                            v.pendingParentVout = nil
+                        } else if let parent, parent.spent, let spentBy = parent.txid,
+                                  spentBy != pendingTxid {
+                            // The parent UTXO was spent by a DIFFERENT
+                            // transaction, so the pending spend can
+                            // never land — clear the flag. (When
+                            // spentBy == pendingTxid the spend IS out
+                            // and the tx fetch just lagged; the flag is
+                            // kept so the next refresh funds the
+                            // vault. When spentBy is nil the spender is
+                            // unknown, so the flag is kept too.)
                             v.pendingFundingTxid = nil
                             v.pendingParentTxid = nil
                             v.pendingParentVout = nil
@@ -750,6 +784,25 @@ enum BackgroundVaultManager {
                         }
                     }
                 } else if let fundingTxid = v.fundingTxid, let fundingVout = v.fundingVout {
+                    // The address UTXO list is empty, but the funding
+                    // txid is known. Only retire when the outspend
+                    // check PROVES the UTXO was spent. When it says
+                    // not spent, the funding transaction exists and
+                    // its output is still unspent — the empty list is
+                    // explorer lag (the address index trails the tx
+                    // index by seconds/minutes), not an empty vault.
+                    // The old code cleared the funding fields here,
+                    // which zeroed the balance of a just-funded change
+                    // vault on the refresh right after its broadcast
+                    // (spend ea7c8b1a…, change 4,998,000 litoshis to
+                    // ltc1qd0g0…, Dec 6): the tx was indexed, so
+                    // outspend answered spent=false, and the vault
+                    // was left unfunded until a later refresh
+                    // happened to re-fund it. Keep the cached
+                    // funding on a not-spent answer; the next refresh
+                    // corrects it from the UTXO list once indexed.
+                    // (If outspend throws — tx not indexed yet — the
+                    // catch below leaves the cached state too.)
                     let spent = try await ExplorerAPI.outspend(txid: fundingTxid, vout: fundingVout, network: v.network)
                     if spent.spent {
                         v.isSpent = true
@@ -757,13 +810,6 @@ enum BackgroundVaultManager {
                         v.fundingAmount = 0
                         v.confirmedAmount = 0
                         v.unconfirmedAmount = 0
-                        v.fundingConfirmed = false
-                    } else {
-                        v.fundingTxid = nil
-                        v.fundingVout = nil
-                        v.fundingAmount = nil
-                        v.confirmedAmount = nil
-                        v.unconfirmedAmount = nil
                         v.fundingConfirmed = false
                     }
                 } else {
@@ -1095,32 +1141,16 @@ final class WalletModel: ObservableObject {
         return txid
     }
 
-    /// Remove a vault that was created for a send that never broadcast
-    /// (e.g. the change vault from a failed or cancelled solve). Only
-    /// removes vaults that never received funds, so a change vault from
-    /// a successful broadcast — which has a funding txid by then — is
-    /// never touched.
-    ///
-    /// NEVER discards a vault with a pending funding txid: once a
-    /// spend has been signed, its transaction may already be on the
-    /// chain even if the broadcast call reported failure (the
-    /// explorer can lag the mempool, and a single immediate outspend
-    /// check can miss it). The Dec 6 loss was exactly this: the
-    /// broadcast threw, the outspend check missed the just-broadcast
-    /// tx c7a93c1d…, and this function deleted the change vault —
-    /// 44,985,470 litoshis to ltc1qdyr… — while the tx was actually
-    /// out. A pending vault is reconciled by the next refresh
-    /// instead (see refreshVaults): it is funded from the tx if the
-    /// tx exists, and only cleared when the tx is absent AND the
-    /// parent UTXO is still unspent. Safe to discard: a vault whose
-    /// solve failed before any transaction was signed.
-    func discardUnfundedVault(_ id: UUID) {
-        store.vaults.removeAll {
-            $0.id == id && ($0.fundingAmount ?? 0) == 0 && $0.fundingTxid == nil && $0.pendingFundingTxid == nil
-        }
-        saveStore()
-    }
-
+    // NOTE: there used to be a discardUnfundedVault(_:) here that
+    // deleted an unfunded change vault after a failed/cancelled
+    // solve or a post-solve re-validation. It was removed (Dec 6):
+    // deleting vault records is how change was lost — first the
+    // 44,985,470 litoshis to ltc1qdyr… (spend c7a93c1d…), then the
+    // 4,998,000 litoshis to ltc1qd0g0… (spend ea7c8b1a…). A change
+    // vault that never received funds is a harmless unfunded record
+    // (the refresh leaves it unfunded, and reconciles it if funds
+    // ever arrive); deleting it can destroy the only copy of its
+    // secret. No code path in the app deletes vaults anymore.
     // MARK: lock / unlock
 
     func storeExists() -> Bool {
@@ -1569,11 +1599,33 @@ final class WalletModel: ObservableObject {
         for (txid, network) in pending {
             defer { store.reconciledSpendTxids.append(txid) }
             guard let tx = try? await ExplorerAPI.fetchTx(txid: txid, network: network) else { continue }
-            for vout in tx.vout {
+            for (voutIndex, vout) in tx.vout.enumerated() {
                 guard vout.scriptpubkey_type == "v0_p2wsh",
                       let address = vout.scriptpubkey_address,
-                      let value = vout.value,
-                      !knownAddresses.contains(address),
+                      let value = vout.value else { continue }
+                // Claimed by a vault in the store: make sure that
+                // vault is actually funded from this output. An
+                // earlier refresh could have cleared its funding on
+                // explorer lag (see refreshVaults), leaving the
+                // record present but the balance at zero — re-fund
+                // it here from the spend itself, by address.
+                if let idx = store.vaults.firstIndex(where: { $0.address == address }),
+                   !store.vaults[idx].isSpent,
+                   (store.vaults[idx].fundingTxid == nil || (store.vaults[idx].fundingAmount ?? 0) == 0) {
+                    store.vaults[idx].fundingTxid = txid
+                    store.vaults[idx].fundingVout = voutIndex
+                    store.vaults[idx].fundingAmount = value
+                    store.vaults[idx].isChange = true
+                    let confirmed = tx.status?.confirmed == true
+                    store.vaults[idx].fundingConfirmed = confirmed
+                    store.vaults[idx].confirmedAmount = confirmed ? value : 0
+                    store.vaults[idx].unconfirmedAmount = confirmed ? 0 : value
+                    store.vaults[idx].pendingFundingTxid = nil
+                    store.vaults[idx].pendingParentTxid = nil
+                    store.vaults[idx].pendingParentVout = nil
+                    continue
+                }
+                guard !knownAddresses.contains(address),
                       !destinations.contains(address),
                       !store.lostChange.contains(where: { $0.address == address && $0.spendTxid == txid }) else { continue }
                 store.lostChange.append(LostChange(id: UUID(), spendTxid: txid, address: address,

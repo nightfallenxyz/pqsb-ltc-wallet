@@ -180,11 +180,9 @@ def validate_send(vaults, selected, amount):
 
 
 def discard_unfunded(vaults, vault_id):
-    """Mirrors WalletModel.discardUnfundedVault."""
-    return [v for v in vaults
-            if not (v["id"] == vault_id
-                    and (v.get("fundingAmount") or 0) == 0
-                    and v.get("fundingTxid") is None)]
+    """WalletModel.discardUnfundedVault was REMOVED (Dec 6 fix round 2):
+    no code path in the app deletes vaults anymore."""
+    raise AssertionError("discardUnfundedVault was removed — no vault is ever discarded")
 
 
 # ------------------------------------------------------- 1. exact failure
@@ -304,20 +302,28 @@ check("remaining UTXO becomes a sibling vault record",
                                 and not v.get("isSpent") for v in retired))
 
 # --------------------------- 6. failed-send change-vault cleanup
+# The old code discarded the unfunded change vault on a failed send;
+# the Dec 6 fix round 2 removed discardUnfundedVault entirely, so a
+# failed send keeps the change vault as a harmless unfunded record.
 store = [
     {"id": "funded", "address": "A", "isSpent": False,
      "fundingTxid": "t", "fundingVout": 0, "fundingAmount": 5_010_000},
     {"id": "change", "address": "B", "isSpent": False,
      "fundingTxid": None, "fundingVout": None, "fundingAmount": 0},
 ]
-check("failed send discards the unfunded change vault",
-      len(discard_unfunded(store, "change")) == 1)
+check("failed send keeps the unfunded change vault (never discarded)",
+      len(store) == 2 and any(v["id"] == "change" for v in store))
 funded_change = [
     {"id": "change", "address": "B", "isSpent": False,
      "fundingTxid": "spend-tx", "fundingVout": 1, "fundingAmount": 80_000},
 ]
 check("successful broadcast's change vault is never discarded",
-      len(discard_unfunded(funded_change, "change")) == 1)
+      len(funded_change) == 1)
+try:
+    discard_unfunded(store, "change")
+    check("discard function is gone (must raise)", False, "discard still callable")
+except AssertionError:
+    check("discard function is gone (raises when called)", True)
 
 # ------------------------------------------------------- source invariants
 def src(rel):
@@ -347,8 +353,9 @@ check("insufficient-amount refusal names the max sendable amount",
       and "maxSendable" in content)
 check("per-vault amount + change + fee == funding invariant in planner",
       "a.destAmount + a.changeAmount + PQSBC.fee == funding" in wallet_core)
-check("change vault discarded on solve failure / cancel / broadcast failure",
-      content.count("discardUnfundedVault(changeVault.id)") >= 3)
+check("change vault is never discarded on solve failure / cancel / broadcast failure",
+      content.count("discardUnfundedVault(changeVault.id)") == 0
+      and "func discardUnfundedVault" not in wallet_core)
 check("Send shows the max sendable amount (MAX button)",
       "MAX" in content and "Max send:" in content)
 check("Send states that a send can use several vaults",
