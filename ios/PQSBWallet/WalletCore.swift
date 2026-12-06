@@ -479,6 +479,104 @@ enum BackgroundVaultScheduler {
     }
 }
 
+// MARK: - Multi-vault send planner
+//
+// A PQSB spend has ONE input, so one vault can only pay up to its own
+// funding minus the 2,000-litoshi fee. A send larger than the biggest
+// single vault is therefore split across several vaults, each spent by
+// its own level-80 PQSB transaction (one solve, one broadcast, one
+// fee per vault). This planner is pure: given an amount and the vault
+// list it returns the split, or nil if the amount cannot be sent
+// honestly. It is mirrored in ios/tests/test_multi_vault_send.py.
+//
+// Rules:
+// - Vaults are used largest-first, so the fewest vaults are spent.
+// - Each vault pays at most funding - fee; change = funding - dest - fee.
+// - A change of 1..999 litoshis is dust: shrink this vault's portion
+//   by s (its change grows to at least 1,000) and let a later vault
+//   pay the extra s, with s chosen so the later portion is at least
+//   1,000 too. If no later vault can cover it, the plan fails — the
+//   user adjusts the amount by a few litoshis instead of the app
+//   building a dusty transaction.
+// - A destination portion under 1,000 is dust: fold it into the
+//   previous vault's portion if that vault's change can absorb it,
+//   otherwise the plan fails.
+// - Every allocation satisfies dest + change + fee == funding, and
+//   the destinations sum to exactly the requested amount.
+// - One vault = one UTXO, always: a vault never claims more than its
+//   single funding UTXO (the Dec 5 bug was summing UTXOs into one
+//   vault and building outputs above the real input).
+
+struct VaultAllocation {
+    var vault: Vault
+    var destAmount: Int64
+    var changeAmount: Int64
+}
+
+enum MultiVaultPlanner {
+    static let dustLimit: Int64 = 1_000
+
+    static func plan(amount: Int64, vaults: [Vault]) -> [VaultAllocation]? {
+        guard amount > 0 else { return nil }
+        let funded = vaults
+            .filter { !$0.isSpent && ($0.fundingAmount ?? 0) > 0 }
+            .sorted { ($0.fundingAmount ?? 0) > ($1.fundingAmount ?? 0) }
+        var remaining = amount
+        var allocs: [VaultAllocation] = []
+        for (index, vault) in funded.enumerated() {
+            if remaining <= 0 { break }
+            let funding = vault.fundingAmount ?? 0
+            let capacity = funding - PQSBC.fee
+            if capacity <= 0 { continue }
+            var take = min(remaining, capacity)
+            var change = funding - take - PQSBC.fee
+            if change > 0 && change < dustLimit {
+                let remainingAfter = remaining - take
+                let shift = max(dustLimit - change, dustLimit - remainingAfter)
+                take -= shift
+                change += shift
+                if take < dustLimit { return nil }
+                let laterSpare = funded.dropFirst(index + 1)
+                    .reduce(Int64(0)) { $0 + max(0, ($1.fundingAmount ?? 0) - PQSBC.fee) }
+                if laterSpare < remainingAfter + shift { return nil }
+            }
+            remaining -= take
+            allocs.append(VaultAllocation(vault: vault, destAmount: take, changeAmount: change))
+        }
+        if remaining > 0 { return nil }
+        // Fold a dust destination portion into the previous vault.
+        if let last = allocs.last, last.destAmount < dustLimit {
+            guard allocs.count >= 2 else { return nil }
+            let small = allocs.removeLast()
+            if allocs[allocs.count - 1].changeAmount < small.destAmount { return nil }
+            allocs[allocs.count - 1].destAmount += small.destAmount
+            allocs[allocs.count - 1].changeAmount -= small.destAmount
+            let prevChange = allocs[allocs.count - 1].changeAmount
+            if prevChange > 0 && prevChange < dustLimit { return nil }
+        }
+        guard !allocs.isEmpty else { return nil }
+        guard allocs.reduce(Int64(0)) { $0 + $1.destAmount } == amount else { return nil }
+        for a in allocs {
+            let funding = a.vault.fundingAmount ?? 0
+            guard a.destAmount + a.changeAmount + PQSBC.fee == funding else { return nil }
+            guard a.destAmount >= dustLimit else { return nil }
+            guard a.changeAmount == 0 || a.changeAmount >= dustLimit else { return nil }
+        }
+        return allocs
+    }
+
+    /// The largest amount the wallet can send in one go: every vault
+    /// that can pay at least 1,000 litoshis after the fee, each spent
+    /// in full (change 0). Used by the MAX button.
+    static func maxSendable(vaults: [Vault]) -> (amount: Int64, vaultCount: Int) {
+        let usable = vaults.filter {
+            !$0.isSpent && ($0.fundingAmount ?? 0) - PQSBC.fee >= dustLimit
+        }
+        let amount = usable.reduce(Int64(0)) { $0 + (($1.fundingAmount ?? 0) - PQSBC.fee) }
+        return (amount, usable.count)
+    }
+}
+
 // MARK: - Wallet model
 
 @MainActor
@@ -487,6 +585,10 @@ final class WalletModel: ObservableObject {
     @Published var store = WalletStore()
     @Published var lastError: String?
     @Published var isBusy = false
+    /// Optional USD price for one LTC, from CoinGecko's public price
+    /// endpoint (no key, no account). Nil when it cannot be fetched —
+    /// the wallet never invents a price, it just shows LTC only.
+    @Published var ltcPriceUSD: Double?
 
     /// The password-derived key for the currently unlocked session, held in
     /// memory only. One key for the whole store (store-level salt), so it
@@ -713,6 +815,21 @@ final class WalletModel: ObservableObject {
     func setNetwork(_ network: PQSBNetwork) {
         store.network = network
         saveStore()
+    }
+
+    /// Fetch the LTC/USD price (CoinGecko, public, no key). Best
+    /// effort: any failure leaves the price unset and the UI shows
+    /// LTC only — a missing price is never an error.
+    func fetchPrice() async {
+        guard let url = URL(string: "https://api.coingecko.com/api/v3/simple/price?ids=litecoin&vs_currencies=usd") else { return }
+        var request = URLRequest(url: url)
+        request.setValue("PQSBWallet/0.1", forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let ltc = json["litecoin"] as? [String: Any],
+              let usd = ltc["usd"] as? Double else { return }
+        ltcPriceUSD = usd
     }
 
     // MARK: balances (auto vault management)

@@ -14,12 +14,14 @@ import Foundation
 /// the raw transaction — only then is anything broadcast.
 ///
 /// Solve time is honest, not a promise: the puzzle needs ~2^32 tries on
-/// average at level 80. Desktop CPU took 358–806 s; an iPhone is estimated
-/// at 5–13 minutes in the best case and 20–40 minutes if it throttles or
-/// the app is backgrounded. The UI shows tries and elapsed time, never a
-/// countdown to a promised finish. Solving is CPU-heavy: the phone gets
-/// warm and the battery drains. Keep it plugged in, and do not start a
-/// send on Low Power Mode.
+/// average at level 80. Desktop CPU took 162–806 s; on Ash's iPhone a
+/// full level-80 solve took about 10 s — but one solve can be a lucky
+/// low-try draw (tries are geometrically distributed around ~2^32), so
+/// the sustained phone rate is not proven and a later solve can take
+/// much longer. The UI shows tries and elapsed time, never a countdown
+/// to a promised finish. Solving is CPU-heavy: the phone gets warm and
+/// the battery drains. Keep it plugged in, and do not start a send on
+/// Low Power Mode.
 @MainActor
 final class SolveEngine: ObservableObject {
     enum State {
@@ -100,6 +102,28 @@ final class SolveEngine: ObservableObject {
                 }
             }
             await self.finishCancelled()
+        }
+    }
+
+    /// Solve one spend and return its raw transaction hex, or a
+    /// failure message. Awaits the solver instead of polling from the
+    /// view, so a multi-vault send can solve one vault after another
+    /// in a plain loop: each vault's solve finishes (or fails) before
+    /// the next one starts, and a failure stops the sequence without
+    /// touching the vaults after it.
+    func solveAndSign(job: Data, sign: @escaping (UInt32) -> String?) async -> Result<String, String> {
+        solve(job: job, resumeFrom: 0, sign: sign)
+        while true {
+            switch state {
+            case .done(_, let rawHex):
+                return .success(rawHex)
+            case .failed(let message):
+                return .failure(message)
+            case .cancelled:
+                return .failure("Solve cancelled.")
+            default:
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
         }
     }
 

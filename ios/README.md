@@ -25,6 +25,53 @@ a WKWebView client to the Python wallet server on a PC; that client
 | Balance / history | Public Litecoin explorer API only: litecoinspace.org |
 | Broadcast | Public API only: XChain encoder (`encoder.xchain.io`), the route that proved reliable for the mainnet and testnet PQSB spends; litecoinspace push as fallback |
 
+## Clean main-wallet redesign + multi-vault sends (2026-12-06)
+
+The app is now a normal, mainable Litecoin wallet first, with the
+PQSB quantum proofing underneath — not a dev debug screen.
+
+- **Home:** one big balance (LTC, plus a USD equivalent from
+  CoinGecko's public price endpoint when it can be fetched — the
+  wallet never invents a price, it just shows LTC only when the
+  price is unavailable), one Send and one Receive button, recent
+  activity, and a small "Quantum-resistant • PQSB level 80" badge.
+  No vault jargon on Home.
+- **Vaults are hidden:** all vault detail (per-vault addresses,
+  funding/spend txids, status, retirement) lives in Settings >
+  Advanced > Vaults. They are still auto-managed in the background.
+- **Send:** amount entry, destination, a **MAX** button (fills the
+  largest sendable amount: total balance minus one 2,000-litoshi
+  fee per vault used), the fee and vault count shown live, and a
+  confirmation sheet (amount, destination, fee, vaults used, and
+  the per-vault split) before anything is solved.
+- **Multi-vault sends.** If the amount exceeds the largest single
+  vault, the send now works by spending several vaults — each vault
+  is its own level-80 PQSB transaction (one input, one solve, one
+  broadcast, one 2,000-litoshi fee). `MultiVaultPlanner` in
+  WalletCore.swift picks the fewest vaults (largest-first) and
+  refuses dust change / dust destination portions instead of
+  building them. The exact Dec 5 failure (6,000,000 against vaults
+  of 5,010,000 + 1,072,000) now plans as 5,008,000 + 992,000 with
+  78,000 change — never as an invalid single-vault tx.
+  **Failure semantics:** each vault's transaction is independent.
+  If one vault's solve or broadcast fails after earlier vaults
+  already went out, those stay sent — they are NOT rolled back.
+  The UI reports per-vault status (which txids went out, which
+  vault failed and why) and the total actually sent, and the
+  failed vault stays funded and retryable. A vault is retired
+  only after its own spend broadcasts.
+- **History:** clean transaction list — sends and receives, with
+  direction, amount, and an explorer link per transaction.
+- Solve time: on Ash's iPhone a full level-80 solve took about
+  10 seconds — but one solve can be a lucky low-try draw, so the
+  app never promises ~10 s; the UI shows tries and elapsed time.
+- `ios/tests/test_multi_vault_send.py` mirrors the planner
+  (all checks pass here); the GitHub Actions build is the iOS
+  compile check. No on-device test of the new UI or of a
+  multi-vault send yet. The PC/web wallet was not changed in
+  this redesign — it still has the single-vault send and the old
+  debug-style UI.
+
 ## Broadcast bug fixed (2026-12-05)
 
 The first all-local build signed a spend on Ash's real iPhone but failed
@@ -348,17 +395,23 @@ NOT verified here (cannot be, in this sandbox):
   rates and the ARM-SHA instruction set, not a measurement.
 - No App Store / TestFlight submission, and no sideload install test.
 - No on-device test of the PWA on a real iPhone.
+- No on-device test of the new Home/Send/Settings UI or of a
+  multi-vault send yet. One real-phone solve was measured: ~10 s
+  for a full level-80 solve (Dec 5) — a single data point, possibly
+  a lucky low-try draw, not a guaranteed rate.
 
 ## Remaining limitations
 
-- Solve times vary: 358–806 s in the tested desktop runs; iPhone times
-  are estimated, not measured. The UI shows progress and never promises
-  ~7 min as a bound.
+- Solve times vary: 358–806 s in the tested desktop runs; on Ash's
+  iPhone one full solve took ~10 s, but that may have been a lucky
+  low-try draw — the UI shows progress and never promises a time.
 - Vault store is now PBKDF2 + **AES-GCM** (CryptoKit) — the earlier
   PBKDF2 + HMAC stream cipher flag is resolved for the iOS app. The
   PC/web wallet still uses the old store; that flag still applies there.
-- No multi-vault sends, no fee-bumping, no audit, no standalone Litecoin
-  consensus verifier (inherited from the port).
+- Multi-vault sends are now supported on iOS (one transaction per
+  vault, no rollback of vaults already broadcast). No fee-bumping,
+  no audit, no standalone Litecoin consensus verifier (inherited
+  from the port).
 - Direct-to-vault receive only; inscription (commit/reveal) receive path
   is still an open question.
 - No background-solving guarantee (see "Honest limits first").

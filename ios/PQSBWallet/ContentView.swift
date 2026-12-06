@@ -1,6 +1,9 @@
 import SwiftUI
 import CoreImage
 
+/// Litecoin blue, used as the app accent.
+private let litecoinBlue = Color(red: 0.20, green: 0.36, blue: 0.61)
+
 /// QR code image for a receive address, generated on-device with
 /// CoreImage — no network, no library.
 func qrImage(for string: String) -> UIImage? {
@@ -13,6 +16,16 @@ func qrImage(for string: String) -> UIImage? {
     let context = CIContext()
     guard let cg = context.createCGImage(scaled, from: scaled.extent) else { return nil }
     return UIImage(cgImage: cg)
+}
+
+func shortAddress(_ address: String) -> String {
+    guard address.count > 16 else { return address }
+    return "\(address.prefix(8))…\(address.suffix(6))"
+}
+
+func shortTxid(_ txid: String) -> String {
+    guard txid.count > 16 else { return txid }
+    return "\(txid.prefix(8))…\(txid.suffix(6))"
 }
 
 // MARK: - App root
@@ -43,63 +56,83 @@ struct LockView: View {
     var body: some View {
         NavigationView {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    Text("PQSB Wallet")
-                        .font(.largeTitle).bold()
-                    Text("Quantum-resistant Litecoin wallet. Every send is a level-80 PQSB spend, solved on this phone.")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                    if model.storeExists() {
-                        SecureField("Password", text: $password)
-                            .textFieldStyle(.roundedBorder)
-                            .textContentType(.password)
-                        Button("Unlock") {
-                            busy = true
-                            if model.unlock(password: password) { password = "" }
-                            busy = false
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(password.isEmpty || busy)
-                        if Keychain.hasDerivedKey() {
-                            Button("Unlock with Face ID") {
-                                Task {
-                                    if await model.unlockWithFaceID() { password = "" }
-                                    else { model.lastError = "Face ID unlock failed. Use your password." }
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                    } else {
-                        Text("Create your wallet. Choose a password — it encrypts every vault on this phone.")
+                VStack(spacing: 20) {
+                    VStack(spacing: 8) {
+                        Text("Litecoin")
+                            .font(.system(size: 34, weight: .bold))
+                        Text("Quantum-resistant wallet")
                             .font(.subheadline)
-                        SecureField("Password (8+ characters)", text: $password)
-                            .textFieldStyle(.roundedBorder)
-                            .textContentType(.newPassword)
-                        SecureField("Repeat password", text: $confirmPassword)
-                            .textFieldStyle(.roundedBorder)
-                            .textContentType(.newPassword)
-                        Button("Create wallet") {
-                            guard password == confirmPassword else {
-                                model.lastError = "Passwords do not match."
-                                return
+                            .foregroundColor(.secondary)
+                        Text("PQSB level 80 • solved on this phone")
+                            .font(.caption)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(litecoinBlue.opacity(0.12), in: Capsule())
+                            .foregroundColor(litecoinBlue)
+                    }
+                    .padding(.top, 32)
+                    VStack(spacing: 12) {
+                        if model.storeExists() {
+                            SecureField("Password", text: $password)
+                                .textFieldStyle(.roundedBorder)
+                                .textContentType(.password)
+                            Button("Unlock") {
+                                busy = true
+                                if model.unlock(password: password) { password = "" }
+                                busy = false
                             }
-                            busy = true
-                            if model.unlock(password: password) { password = ""; confirmPassword = "" }
-                            busy = false
+                            .buttonStyle(.borderedProminent)
+                            .tint(litecoinBlue)
+                            .controlSize(.large)
+                            .disabled(password.isEmpty || busy)
+                            if Keychain.hasDerivedKey() {
+                                Button("Unlock with Face ID") {
+                                    Task {
+                                        if await model.unlockWithFaceID() { password = "" }
+                                        else { model.lastError = "Face ID unlock failed. Use your password." }
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        } else {
+                            Text("Create your wallet. Choose a password — it encrypts everything on this phone.")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                                .multilineTextAlignment(.center)
+                            SecureField("Password (8+ characters)", text: $password)
+                                .textFieldStyle(.roundedBorder)
+                                .textContentType(.newPassword)
+                            SecureField("Repeat password", text: $confirmPassword)
+                                .textFieldStyle(.roundedBorder)
+                                .textContentType(.newPassword)
+                            Button("Create wallet") {
+                                guard password == confirmPassword else {
+                                    model.lastError = "Passwords do not match."
+                                    return
+                                }
+                                busy = true
+                                if model.unlock(password: password) { password = ""; confirmPassword = "" }
+                                busy = false
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(litecoinBlue)
+                            .controlSize(.large)
+                            .disabled(password.count < 8 || password != confirmPassword || busy)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(password.count < 8 || password != confirmPassword || busy)
+                        if let error = model.lastError {
+                            Text(error).foregroundColor(.red).font(.callout)
+                        }
                     }
-                    if let error = model.lastError {
-                        Text(error).foregroundColor(.red).font(.callout)
+                    .padding()
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+                    VStack(spacing: 8) {
+                        Text("Losing your password locks your funds forever. There is no recovery, no seed phrase, and no support that can get them back. Write the password down and keep it somewhere safe.")
+                            .font(.callout)
+                            .foregroundColor(.secondary)
+                        Text("Experimental software. PQSB is unaudited research with no machine-checked proof. It is quantum-resistant, not uncrackable, and it still uses ECDSA checks inside the puzzle. Never put in more than you can afford to lose.")
+                            .font(.callout)
+                            .foregroundColor(.secondary)
                     }
-                    Divider()
-                    Text("Losing your password locks your funds forever. There is no recovery, no seed phrase, and no support that can get them back. Write the password down and keep it somewhere safe.")
-                        .font(.callout)
-                        .foregroundColor(.secondary)
-                    Text("Experimental software. PQSB is unaudited research with no machine-checked proof. It is quantum-resistant, not uncrackable, and it still uses ECDSA checks inside the puzzle. Never put in more than you can afford to lose.")
-                        .font(.callout)
-                        .foregroundColor(.secondary)
                 }
                 .padding()
             }
@@ -115,19 +148,22 @@ struct MainTabs: View {
     @ObservedObject var model: WalletModel
     @ObservedObject var solver: SolveEngine
     @Environment(\.scenePhase) private var scenePhase
+    @State private var selectedTab = 0
 
     var body: some View {
-        TabView {
-            BalanceView(model: model)
-                .tabItem { Label("Balance", systemImage: "bitcoinsign.circle") }
-            ReceiveView(model: model)
-                .tabItem { Label("Receive", systemImage: "qrcode") }
+        TabView(selection: $selectedTab) {
+            HomeView(model: model, selectedTab: $selectedTab)
+                .tabItem { Label("Home", systemImage: "house") }
+                .tag(0)
             SendView(model: model, solver: solver)
                 .tabItem { Label("Send", systemImage: "paperplane") }
-            HistoryView(model: model)
-                .tabItem { Label("History", systemImage: "clock") }
-            AboutView(model: model)
-                .tabItem { Label("About", systemImage: "info.circle") }
+                .tag(1)
+            ReceiveView(model: model)
+                .tabItem { Label("Receive", systemImage: "qrcode") }
+                .tag(2)
+            SettingsView(model: model)
+                .tabItem { Label("Settings", systemImage: "gearshape") }
+                .tag(3)
         }
         // Auto vault management, foreground leg: every time the app
         // comes to the foreground, re-check every vault against the
@@ -142,94 +178,158 @@ struct MainTabs: View {
     }
 }
 
-// MARK: - Balance
+// MARK: - Home
 
-struct BalanceView: View {
+struct HomeView: View {
     @ObservedObject var model: WalletModel
+    @Binding var selectedTab: Int
+
+    /// Recent activity, newest first: sends from history, receives
+    /// from funded vaults (funding txid). Receives carry no date —
+    /// the vault's creation date is not the funding date — so the row
+    /// shows the funding txid instead.
+    private var activity: [ActivityRow] {
+        var rows: [ActivityRow] = model.store.history.map {
+            ActivityRow(date: $0.date, title: "Sent", amount: -$0.amountLitoshis, txid: $0.txid, isSend: true)
+        }
+        for vault in model.store.vaults where vault.fundingTxid != nil && (vault.fundingAmount ?? 0) > 0 && !vault.isSpent {
+            rows.append(ActivityRow(date: nil, title: "Received", amount: vault.fundingAmount ?? 0,
+                                    txid: vault.fundingTxid!, isSend: false))
+        }
+        return rows.sorted { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
+    }
 
     var body: some View {
         NavigationView {
-            List {
-                Section {
-                    // ONE unified balance: every unspent vault, added
-                    // together. Confirmed and unconfirmed (mempool) are
-                    // shown separately — pending is never counted as
-                    // confirmed. The per-vault breakdown is below, not
-                    // the headline.
-                    Text(LTC.format(model.confirmedBalance))
-                        .font(.largeTitle).bold()
-                    if model.unconfirmedBalance > 0 {
-                        Text("Pending (unconfirmed): \(LTC.format(model.unconfirmedBalance))")
-                            .font(.callout)
-                            .foregroundColor(.orange)
-                    }
-                    Text(model.network.displayName)
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                    if let last = model.store.lastBackgroundRefreshAt {
-                        Text("Vaults auto-managed in the background. Last checked \(last, style: .relative) ago.")
-                            .font(.callout)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    // Balance card — one balance, nothing else.
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Balance")
+                            .font(.subheadline)
                             .foregroundColor(.secondary)
-                    } else {
-                        Text("Vaults auto-managed in the background — balances refresh when the app opens and while it is suspended.")
-                            .font(.callout)
-                            .foregroundColor(.secondary)
+                        Text(LTC.format(model.confirmedBalance))
+                            .font(.system(size: 44, weight: .bold, design: .rounded))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.6)
+                        if let price = model.ltcPriceUSD {
+                            let usd = Double(model.confirmedBalance) / 100_000_000 * price
+                            Text("≈ $\(usd, specifier: "%.2f")")
+                                .font(.title3)
+                                .foregroundColor(.secondary)
+                        }
+                        if model.unconfirmedBalance > 0 {
+                            Text("Pending: \(LTC.format(model.unconfirmedBalance))")
+                                .font(.callout)
+                                .foregroundColor(.orange)
+                        }
+                        HStack(spacing: 6) {
+                            Text(model.network.displayName)
+                            Text("•")
+                            Text("Quantum-resistant • PQSB level 80")
+                        }
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                     }
-                    Text("Funds sit in one-use PQSB vaults, not normal addresses. Each vault holds one UTXO and is spent once, then retired.")
-                        .font(.callout)
-                        .foregroundColor(.secondary)
-                    Text("The total above is across all vaults — a single send can only spend one vault at a time.")
-                        .font(.callout)
-                        .foregroundColor(.secondary)
-                }
-                if !model.retiredVaultsWithIncoming.isEmpty {
-                    Section {
-                        ForEach(model.retiredVaultsWithIncoming) { vault in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("⚠ Funds sent to a retired vault")
-                                    .font(.callout).bold()
-                                    .foregroundColor(.red)
-                                Text(vault.address)
-                                    .font(.system(.callout, design: .monospaced))
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Text("\(LTC.format(vault.retiredIncomingAmount ?? 0)) arrived after this vault was spent. It is not in your balance above, and the app does not re-spend retired vaults — do not send more to this address.")
+                    .padding()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20))
+
+                    HStack(spacing: 12) {
+                        Button {
+                            selectedTab = 1
+                        } label: {
+                            Label("Send", systemImage: "paperplane.fill")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(litecoinBlue)
+                        .controlSize(.large)
+                        Button {
+                            selectedTab = 2
+                        } label: {
+                            Label("Receive", systemImage: "qrcode")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                    }
+
+                    if !model.retiredVaultsWithIncoming.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("⚠ Funds sent to a retired address")
+                                .font(.callout).bold()
+                                .foregroundColor(.red)
+                            ForEach(model.retiredVaultsWithIncoming) { vault in
+                                Text("\(LTC.format(vault.retiredIncomingAmount ?? 0)) arrived at \(shortAddress(vault.address)) after it was spent. It is not in your balance — do not send more to that address.")
                                     .font(.callout)
                                     .foregroundColor(.secondary)
                             }
                         }
+                        .padding()
+                        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 16))
                     }
-                }
-                Section("Vaults") {
-                    if model.store.vaults.isEmpty {
-                        Text("No vaults yet. Go to Receive to make your first one.")
-                            .foregroundColor(.secondary)
-                    }
-                    ForEach(model.store.vaults) { vault in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(vault.address)
-                                .font(.system(.callout, design: .monospaced))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Recent activity")
+                                .font(.headline)
+                            Spacer()
+                            NavigationLink("See all") { HistoryView(model: model) }
+                                .font(.callout)
+                        }
+                        if activity.isEmpty {
+                            Text("No transactions yet. Tap Receive to get your first address.")
+                                .font(.callout)
+                                .foregroundColor(.secondary)
+                        }
+                        ForEach(activity.prefix(5)) { row in
                             HStack {
-                                Text(LTC.format(vault.balanceLitoshis))
+                                Image(systemName: row.isSend ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+                                    .foregroundColor(row.isSend ? .secondary : .green)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(row.title)
+                                        .font(.callout).bold()
+                                    Text(shortTxid(row.txid))
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                }
                                 Spacer()
-                                Text(vault.statusLabel)
-                                    .foregroundColor(vault.isSpent ? .secondary : .green)
+                                Text("\(row.amount < 0 ? "−" : "+")\(LTC.format(abs(row.amount)))")
+                                    .font(.callout).bold()
+                                    .foregroundColor(row.isSend ? .primary : .green)
                             }
-                            .font(.callout)
+                            .padding(.vertical, 6)
+                            Divider()
                         }
                     }
+
+                    if let last = model.store.lastBackgroundRefreshAt {
+                        Text("Balances refresh automatically in the background. Last checked \(last, style: .relative) ago.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    } else {
+                        Text("Balances refresh automatically in the background.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    if let error = model.lastError {
+                        Text(error).foregroundColor(.red).font(.callout)
+                    }
                 }
+                .padding()
             }
-            .navigationTitle("Balance")
+            .navigationTitle("Litecoin")
             .toolbar {
                 Button("Refresh") {
                     Task { await model.refreshBalances() }
                 }
             }
             .refreshable { await model.refreshBalances() }
-            .task { await model.refreshBalances() }
+            .task {
+                await model.refreshBalances()
+                await model.fetchPrice()
+            }
             .alert("Wallet", isPresented: .constant(model.lastError != nil)) {
                 Button("OK") { model.lastError = nil }
             } message: {
@@ -237,6 +337,15 @@ struct BalanceView: View {
             }
         }
     }
+}
+
+private struct ActivityRow: Identifiable {
+    var id: String { txid + title }
+    var date: Date?
+    var title: String
+    var amount: Int64
+    var txid: String
+    var isSend: Bool
 }
 
 // MARK: - Receive
@@ -248,60 +357,55 @@ struct ReceiveView: View {
     var body: some View {
         NavigationView {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    Text("Receive into a fresh PQSB vault")
-                        .font(.headline)
-                    Text("A new address is made for every receive — each receipt gets its own level-80 vault. A vault holds one UTXO and is spent once — change from a send goes to a new vault, never back to a spent one. The last address stays valid until it is spent, but this screen always offers a new one.")
-                        .font(.callout)
-                        .foregroundColor(.secondary)
+                VStack(spacing: 20) {
                     if let vault = model.currentReceiveVault {
-                        if let qr = qrImage(for: vault.address) {
-                            Image(uiImage: qr)
-                                .interpolation(.none)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: 220, height: 220)
-                                .padding()
-                                .background(Color.white, in: RoundedRectangle(cornerRadius: 12))
-                                .frame(maxWidth: .infinity, alignment: .center)
-                        }
-                        Text(vault.address)
-                            .font(.system(.body, design: .monospaced))
-                            .padding()
-                            .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
-                        HStack {
-                            Button(copied ? "Copied" : "Copy address") {
-                                UIPasteboard.general.string = vault.address
-                                copied = true
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
+                        VStack(spacing: 16) {
+                            if let qr = qrImage(for: vault.address) {
+                                Image(uiImage: qr)
+                                    .interpolation(.none)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 220, height: 220)
+                                    .padding()
+                                    .background(Color.white, in: RoundedRectangle(cornerRadius: 16))
                             }
-                            .buttonStyle(.borderedProminent)
-                            Button("New vault") { model.ensureFreshReceiveVault() }
-                                .buttonStyle(.bordered)
+                            Text(vault.address)
+                                .font(.system(.body, design: .monospaced))
+                                .padding()
+                                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                            HStack(spacing: 12) {
+                                Button(copied ? "Copied" : "Copy address") {
+                                    UIPasteboard.general.string = vault.address
+                                    copied = true
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(litecoinBlue)
+                                Button("New address") { model.ensureFreshReceiveVault() }
+                                    .buttonStyle(.bordered)
+                            }
                         }
-                        Text("\(model.network.displayName) • \(vault.statusLabel)")
-                            .font(.callout)
-                            .foregroundColor(.secondary)
-                        Text("This address is checked automatically in the background. Once funds arrive, the next address shown here is a fresh vault.")
+                        Text("\(model.network.displayName) • a new address is made for every receive")
                             .font(.callout)
                             .foregroundColor(.secondary)
                     } else {
-                        Button("Make my first vault") { model.ensureFreshReceiveVault() }
+                        Button("Make my first address") { model.ensureFreshReceiveVault() }
                             .buttonStyle(.borderedProminent)
+                            .tint(litecoinBlue)
+                            .controlSize(.large)
                     }
                     if let error = model.lastError {
                         Text(error).foregroundColor(.red).font(.callout)
                     }
-                    Text("Only send Litecoin to this address, on the network shown above. Sending anything else, or sending to a vault that is already spent, can lose funds.")
+                    Text("Only send Litecoin to this address, on the network shown above. Sending anything else can lose funds.")
                         .font(.callout)
                         .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
                 }
                 .padding()
             }
             .navigationTitle("Receive")
             .onAppear {
-                // Always offer a fresh address: if the current one was
-                // funded since last time, this generates the next vault.
                 model.ensureFreshReceiveVault()
                 Task { await model.refreshBalances() }
             }
@@ -315,17 +419,36 @@ struct SendView: View {
     @ObservedObject var model: WalletModel
     @ObservedObject var solver: SolveEngine
 
-    @State private var selectedVaultID: UUID?
     @State private var destination = ""
     @State private var amountText = ""
     @State private var phase: Phase = .form
+    @State private var showConfirm = false
+    @State private var pendingPlan: [VaultAllocation]?
+    @State private var pendingDestination = ""
+    @State private var pendingAmount: Int64 = 0
     @State private var resultMessage = ""
-    @State private var broadcastTxid: String?
+    @State private var failedMessage: String?
+    @State private var sentResults: [SentResult] = []
+    @State private var currentVaultIndex = 0
+    @State private var totalVaults = 0
 
     enum Phase { case form, solving, broadcasting, done, failed }
 
-    private var selectedVault: Vault? {
-        model.store.vaults.first { $0.id == selectedVaultID }
+    struct SentResult: Identifiable {
+        var id = UUID()
+        var txid: String
+        var amount: Int64
+    }
+
+    private var enteredAmount: Int64? { LTC.parse(amountText) }
+
+    private var previewPlan: [VaultAllocation]? {
+        guard let amount = enteredAmount, amount > 0 else { return nil }
+        return MultiVaultPlanner.plan(amount: amount, vaults: model.store.vaults)
+    }
+
+    private var maxSend: (amount: Int64, vaultCount: Int) {
+        MultiVaultPlanner.maxSendable(vaults: model.store.vaults)
     }
 
     var body: some View {
@@ -338,7 +461,15 @@ struct SendView: View {
                     case .solving:
                         solvingView
                     case .broadcasting:
-                        ProgressView("Broadcasting…").padding()
+                        VStack(spacing: 12) {
+                            ProgressView("Broadcasting vault \(currentVaultIndex) of \(totalVaults)…")
+                            if !sentResults.isEmpty {
+                                Text("\(sentResults.count) of \(totalVaults) sent so far.")
+                                    .font(.callout)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .padding()
                     case .done:
                         doneView
                     case .failed:
@@ -348,43 +479,73 @@ struct SendView: View {
                 .padding()
             }
             .navigationTitle("Send")
+            .sheet(isPresented: $showConfirm) {
+                if let plan = pendingPlan {
+                    confirmationSheet(plan: plan)
+                }
+            }
         }
     }
 
     @ViewBuilder
     private var sendForm: some View {
-        Text("Send with a level-80 PQSB spend")
-            .font(.headline)
+        Text("Send Litecoin")
+            .font(.title2).bold()
         if model.fundedVaults.isEmpty {
-            Text("No funded vault yet. Receive Litecoin into a vault first, then come back here.")
+            Text("No funds yet. Receive Litecoin first, then come back here.")
                 .foregroundColor(.secondary)
         } else {
-            vaultMenu
-            TextField("Destination Litecoin address", text: $destination)
-                .textFieldStyle(.roundedBorder)
-                .autocapitalization(.none)
-                .disableAutocorrection(true)
-            TextField("Amount (LTC)", text: $amountText)
-                .textFieldStyle(.roundedBorder)
-                .keyboardType(.decimalPad)
-            if let vault = selectedVault {
-                Text("From this vault: \(LTC.format(vault.fundingAmount ?? 0))  •  Max send: \(LTC.format(max(0, (vault.fundingAmount ?? 0) - PQSBC.fee)))  •  Fee: \(LTC.format(PQSBC.fee))")
+            VStack(alignment: .leading, spacing: 12) {
+                Text("To")
                     .font(.callout)
                     .foregroundColor(.secondary)
-                Text("Sending the full balance (minus the fee) spends the vault exactly, with no change. Sending less creates a fresh vault for the change. Total across all vaults is \(LTC.format(model.totalBalance)), but one send can only spend a single vault — if this vault is too small, the app picks one that covers the amount, or tells you none can.")
+                TextField("Litecoin address", text: $destination)
+                    .textFieldStyle(.roundedBorder)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                Text("Amount")
                     .font(.callout)
                     .foregroundColor(.secondary)
+                HStack {
+                    TextField("0.00", text: $amountText)
+                        .textFieldStyle(.roundedBorder)
+                        .keyboardType(.decimalPad)
+                    Button("MAX") {
+                        amountText = LTC.format(maxSend.amount)
+                            .replacingOccurrences(of: " LTC", with: "")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(litecoinBlue)
+                }
+                Text("Available: \(LTC.format(model.totalBalance))" +
+                     (maxSend.vaultCount > 0 ? " • Max send: \(LTC.format(maxSend.amount))" : ""))
+                    .font(.callout)
+                    .foregroundColor(.secondary)
+                if let amount = enteredAmount, amount > 0 {
+                    if let plan = previewPlan {
+                        let fee = Int64(plan.count) * PQSBC.fee
+                        Text("Fee: \(LTC.format(fee)) (\(plan.count) vault\(plan.count == 1 ? "" : "s") × \(LTC.format(PQSBC.fee))) • You receive: \(LTC.format(amount))")
+                            .font(.callout)
+                            .foregroundColor(.secondary)
+                    } else {
+                        Text("This amount can't be sent — max send is \(LTC.format(maxSend.amount)) across \(maxSend.vaultCount) vault\(maxSend.vaultCount == 1 ? "" : "s"). Adjust the amount, or use MAX.")
+                            .font(.callout)
+                            .foregroundColor(.red)
+                    }
+                }
             }
             if ProcessInfo.processInfo.isLowPowerModeEnabled {
                 Text("Low Power Mode is on. Solving is CPU-heavy and will be slower and may be paused by the system. Turn it off and plug the phone in before sending.")
                     .foregroundColor(.orange)
                     .font(.callout)
             }
-            Text("Solving takes minutes and the phone will get warm. Keep it plugged in. You can cancel before anything is broadcast — cancelling loses nothing; the vault stays funded.")
+            Text("Each send is a level-80 PQSB spend, solved on this phone. You can cancel before anything is broadcast — cancelling loses nothing; a vault stays funded until its transaction goes out.")
                 .font(.callout)
                 .foregroundColor(.secondary)
-            Button("Solve & send") { Task { await startSend() } }
+            Button("Review send") { reviewSend() }
                 .buttonStyle(.borderedProminent)
+                .tint(litecoinBlue)
+                .controlSize(.large)
                 .disabled(destination.isEmpty || amountText.isEmpty)
             if let error = model.lastError {
                 Text(error).foregroundColor(.red).font(.callout)
@@ -392,36 +553,70 @@ struct SendView: View {
         }
     }
 
-    /// Vault picker as a Menu, not a Picker: a Picker with an optional
-    /// selection confused the compiler inside this view builder (it fell
-    /// back to the Table Group overload and failed to infer its generic).
-    private var vaultMenu: some View {
-        Menu {
-            ForEach(model.fundedVaults) { vault in
-                Button("\(vault.address.prefix(12))… — \(LTC.format(vault.fundingAmount ?? 0))") {
-                    selectedVaultID = vault.id
+    @ViewBuilder
+    private func confirmationSheet(plan: [VaultAllocation]) -> some View {
+        NavigationView {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("Confirm send")
+                        .font(.title2).bold()
+                    VStack(alignment: .leading, spacing: 8) {
+                        row(label: "To", value: shortAddress(pendingDestination))
+                        row(label: "Amount", value: LTC.format(pendingAmount))
+                        row(label: "Fee", value: LTC.format(Int64(plan.count) * PQSBC.fee))
+                        row(label: "Total", value: LTC.format(pendingAmount))
+                        row(label: "Vaults used", value: "\(plan.count) — each spent by its own PQSB transaction")
+                    }
+                    .padding()
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("How it will be sent")
+                            .font(.headline)
+                        ForEach(plan.indices, id: \.self) { i in
+                            let alloc = plan[i]
+                            Text("Vault \(i + 1): \(LTC.format(alloc.destAmount)) to the destination" +
+                                 (alloc.changeAmount > 0 ? ", \(LTC.format(alloc.changeAmount)) change to a fresh vault" : ", no change") +
+                                 ", fee \(LTC.format(PQSBC.fee))")
+                                .font(.callout)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    Text("Each vault is its own transaction. If one vault fails after earlier ones have gone out, those stay sent — the app shows which ones went out and which failed, and the failed vault stays funded so you can retry it. Nothing is rolled back.")
+                        .font(.callout)
+                        .foregroundColor(.secondary)
+                    Button("Send \(LTC.format(pendingAmount))") {
+                        showConfirm = false
+                        Task { await executeSend(plan: plan) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(litecoinBlue)
+                    .controlSize(.large)
+                    Button("Cancel") { showConfirm = false }
+                        .buttonStyle(.bordered)
+                        .frame(maxWidth: .infinity)
                 }
+                .padding()
             }
-        } label: {
-            HStack {
-                Text(selectedVault.map { "From: \($0.address.prefix(12))…" } ?? "Choose a vault")
-                Spacer()
-                Image(systemName: "chevron.up.chevron.down")
-                    .foregroundColor(.secondary)
-            }
-            .padding(8)
-            .background(Color(.secondarySystemBackground))
-            .cornerRadius(8)
+            .navigationBarTitleDisplayMode(.inline)
         }
-        .onAppear {
-            if selectedVaultID == nil { selectedVaultID = model.fundedVaults.first?.id }
+    }
+
+    private func row(label: String, value: String) -> some View {
+        HStack {
+            Text(label).foregroundColor(.secondary)
+            Spacer()
+            Text(value).bold()
         }
+        .font(.callout)
     }
 
     private var solvingView: some View {
         Group {
             Text("Solving the PQSB puzzle on this phone")
                 .font(.headline)
+            Text("Vault \(currentVaultIndex) of \(totalVaults)")
+                .font(.callout)
+                .foregroundColor(.secondary)
             ProgressView(value: solver.progress)
             Text("\(solver.searched.formatted()) / \(solver.total.formatted()) tries")
                 .font(.callout)
@@ -434,12 +629,11 @@ struct SendView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
-            Text("This is an average, not a promise: a level-80 puzzle needs about 4 billion tries. It can take 5–40 minutes depending on the phone and heat. Do not close the app — if it is killed, you can resume the solve from where it stopped.")
+            Text("On this iPhone a full level-80 solve took about 10 seconds — but one solve can be a lucky low-try draw, and a later solve can take much longer. Do not close the app while it solves. If it is killed, you can resume from where it stopped.")
                 .font(.callout)
                 .foregroundColor(.secondary)
-            Button("Cancel solve") {
+            Button("Cancel send") {
                 solver.cancel()
-                phase = .form
             }
             .buttonStyle(.bordered)
         }
@@ -448,196 +642,207 @@ struct SendView: View {
     private var doneView: some View {
         Group {
             Text("Sent")
-                .font(.headline)
+                .font(.title2).bold()
             Text(resultMessage)
-            if let txid = broadcastTxid {
-                Text(txid)
-                    .font(.system(.callout, design: .monospaced))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Link("View on the explorer", destination: ExplorerAPI.explorerTxURL(txid: txid, network: model.network))
+            ForEach(sentResults) { result in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(LTC.format(result.amount))")
+                        .font(.callout).bold()
+                    Link("View on the explorer: \(shortTxid(result.txid))",
+                         destination: ExplorerAPI.explorerTxURL(txid: result.txid, network: model.network))
+                        .font(.callout)
+                }
+                .padding(.vertical, 4)
             }
-            Button("Send another") {
+            if let failed = failedMessage {
+                Text(failed)
+                    .foregroundColor(.orange)
+                    .font(.callout)
+            }
+            Button("Done") {
                 phase = .form
                 destination = ""
                 amountText = ""
-                broadcastTxid = nil
+                sentResults = []
+                failedMessage = nil
             }
             .buttonStyle(.borderedProminent)
+            .tint(litecoinBlue)
         }
     }
 
     private var failedView: some View {
         Group {
             Text("Send failed")
-                .font(.headline)
-            Text(resultMessage)
+                .font(.title2).bold()
+            if !sentResults.isEmpty {
+                Text("These vaults DID go out — they are not rolled back:")
+                    .font(.callout)
+                ForEach(sentResults) { result in
+                    Link("Sent \(LTC.format(result.amount)): \(shortTxid(result.txid))",
+                         destination: ExplorerAPI.explorerTxURL(txid: result.txid, network: model.network))
+                        .font(.callout)
+                }
+            }
+            Text(failedMessage ?? "The send failed.")
                 .foregroundColor(.red)
-            Text("Nothing was broadcast unless the explorer link above shows the transaction. The vault is still funded if no transaction went out.")
+            Text("The vault that failed is still funded — you can retry it. Nothing was broadcast for it unless the explorer shows its transaction.")
                 .font(.callout)
                 .foregroundColor(.secondary)
-            Button("Back") { phase = .form }
-                .buttonStyle(.borderedProminent)
+            Button("Back") {
+                phase = .form
+                sentResults = []
+                failedMessage = nil
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(litecoinBlue)
         }
     }
 
-    private func startSend() async {
-        guard let amount = LTC.parse(amountText),
-              amount > 0,
-              let destScript = PQSBC.script(for: destination, network: model.network) else {
+    private func reviewSend() {
+        guard let amount = LTC.parse(amountText), amount > 0,
+              PQSBC.script(for: destination, network: model.network) != nil else {
             model.lastError = "Check the destination address and amount."
             return
         }
-        let fee = PQSBC.fee
-        // A PQSB spend has ONE input, so it can only spend ONE vault.
-        // If the picked vault is too small, auto-select the smallest
-        // vault that covers amount + fee. If no single vault can cover
-        // it, refuse outright — never build a spend whose outputs
-        // exceed its input (Dec 5: outputs 0.0608 LTC against a
-        // 0.0501 LTC input, rejected by both broadcast routes with
-        // bad-txns-in-belowout). Multi-vault sends are not supported.
-        var vault = selectedVault
-        if let v = vault, let fa = v.fundingAmount, amount + fee > fa {
-            if let covering = model.vaultCovering(amount: amount) {
-                selectedVaultID = covering.id
-                vault = covering
-            } else {
-                model.lastError = "No single vault holds enough — the largest single vault holds \(LTC.format(model.largestSingleVaultBalance)). The total across all vaults is \(LTC.format(model.totalBalance)), but a PQSB spend can only spend one vault at a time, so this amount cannot be sent in one go."
-                return
-            }
-        }
-        guard let vault,
-              let fundingTxidHex = vault.fundingTxid,
-              let fundingTxid = Data(hex: fundingTxidHex),
-              let fundingVout = vault.fundingVout,
-              let fundingAmount = vault.fundingAmount else {
-            model.lastError = "Check the destination address and amount."
+        guard let plan = MultiVaultPlanner.plan(amount: amount, vaults: model.store.vaults) else {
+            let max = maxSend
+            model.lastError = "This amount can't be sent. Max send is \(LTC.format(max.amount)) across \(max.vaultCount) vault\(max.vaultCount == 1 ? "" : "s") — adjust the amount, or tap MAX."
             return
         }
-        guard amount + fee <= fundingAmount else {
-            model.lastError = "Amount plus the \(LTC.format(fee)) fee is more than the vault holds."
-            return
-        }
-        // Live check against the explorer, right before solving: the
-        // funding UTXO must still exist and be exactly the cached
-        // value. A stale or summed balance must never reach the solver.
-        guard await model.validateFundingUTXO(vault) else {
-            await model.refreshBalances()
-            model.lastError = "The vault's funding changed — balances were refreshed, check the amount and try again."
-            return
-        }
-        let changeAmount = fundingAmount - amount - fee
-        guard changeAmount == 0 || changeAmount >= 1_000 else {
-            model.lastError = "The change would be dust. Send the full balance minus the fee, or a smaller amount."
-            return
-        }
-        // Invariant: outputs + fee must equal the single input exactly.
-        // If this ever fails, the spend is not built.
-        guard amount + changeAmount + fee == fundingAmount else {
-            model.lastError = "Internal error: the amounts do not add up to the vault's funding. Nothing was built."
-            return
-        }
-        guard let secret = model.decryptSecret(for: vault) else {
-            model.lastError = "Could not decrypt the vault. Lock and unlock the wallet and try again."
-            return
-        }
-        // Change goes to a fresh vault, created before the spend.
-        var changeVault: Vault?
-        var changeScript: Data?
-        if changeAmount > 0 {
-            guard let created = model.createVault() else {
-                model.lastError = "Could not create a change vault."
-                return
-            }
-            changeVault = created
-            changeScript = PQSBC.script(for: created.address, network: model.network)
-            guard changeScript != nil else {
-                model.lastError = "Could not build the change address."
-                return
-            }
-        }
-        let sequence: UInt32 = 2_147_483_649
-        guard let job = PQSBC.buildJob(secret: secret, fundingTxid: fundingTxid,
-                                       fundingVout: UInt32(fundingVout), fundingAmount: fundingAmount,
-                                       destScript: destScript, destAmount: amount,
-                                       changeScript: changeScript, changeAmount: changeAmount,
-                                       sequence: sequence) else {
-            if let changeVault { model.discardUnfundedVault(changeVault.id) }
-            model.lastError = "Could not build the solver job."
+        pendingPlan = plan
+        pendingDestination = destination
+        pendingAmount = amount
+        showConfirm = true
+    }
+
+    /// Run a multi-vault send: one level-80 PQSB transaction per
+    /// vault, in order, each solved and broadcast before the next
+    /// starts. Failure semantics, by design: a vault that already
+    /// broadcast is NOT rolled back — its txid is recorded and its
+    /// vault retired. A vault that fails (solve, sign, or broadcast)
+    /// stops the sequence, stays funded, and is reported as failed
+    /// with the reason, so the user can retry just the remainder.
+    /// A change vault is created per vault before its solve, and
+    /// discarded if that vault's send never broadcasts.
+    private func executeSend(plan: [VaultAllocation]) async {
+        guard let destScript = PQSBC.script(for: pendingDestination, network: model.network) else {
+            model.lastError = "Check the destination address."
             return
         }
         phase = .solving
-        solver.solve(job: job, resumeFrom: 0) { locktime in
-            PQSBC.signSpend(secret: secret, fundingTxid: fundingTxid,
-                            fundingVout: UInt32(fundingVout), fundingAmount: fundingAmount,
-                            destScript: destScript, destAmount: amount,
-                            changeScript: changeScript, changeAmount: changeAmount,
-                            sequence: sequence, locktime: locktime)?.hexString
-        }
-        // Watch for the solver finishing, then broadcast.
-        Task { @MainActor in
-            while true {
-                switch solver.state {
-                case .done(let locktime, let rawHex):
-                    _ = locktime
-                    await broadcast(rawHex: rawHex, vault: vault, amount: amount, changeVault: changeVault, changeAmount: changeAmount)
-                    return
-                case .failed(let message):
-                    // The change vault was created before the solve; the
-                    // send never broadcast, so discard it rather than
-                    // leaving a phantom unfunded vault behind.
-                    if let changeVault { model.discardUnfundedVault(changeVault.id) }
-                    resultMessage = message
+        sentResults = []
+        failedMessage = nil
+        totalVaults = plan.count
+        let sequence: UInt32 = 2_147_483_649
+        for (index, alloc) in plan.enumerated() {
+            currentVaultIndex = index + 1
+            let vault = alloc.vault
+            guard let fundingTxidHex = vault.fundingTxid,
+                  let fundingTxid = Data(hex: fundingTxidHex),
+                  let fundingVout = vault.fundingVout,
+                  let fundingAmount = vault.fundingAmount else {
+                failedMessage = "Vault \(index + 1) of \(plan.count): its funding is missing. The vaults before it, if any, already went out."
+                phase = .failed
+                return
+            }
+            // Live check against the explorer, right before solving:
+            // the funding UTXO must still exist and be exactly the
+            // cached value. A stale balance must never reach the solver.
+            guard await model.validateFundingUTXO(vault) else {
+                await model.refreshBalances()
+                failedMessage = "Vault \(index + 1) of \(plan.count): its funding changed — balances were refreshed. Retry the send; the vaults before it, if any, already went out."
+                phase = .failed
+                return
+            }
+            guard let secret = model.decryptSecret(for: vault) else {
+                failedMessage = "Vault \(index + 1) of \(plan.count): could not decrypt the vault. Lock and unlock the wallet and try again."
+                phase = .failed
+                return
+            }
+            // Change goes to a fresh vault, created before the spend.
+            var changeVault: Vault?
+            var changeScript: Data?
+            if alloc.changeAmount > 0 {
+                guard let created = model.createVault() else {
+                    failedMessage = "Vault \(index + 1) of \(plan.count): could not create a change vault."
                     phase = .failed
                     return
-                case .cancelled:
+                }
+                changeVault = created
+                changeScript = PQSBC.script(for: created.address, network: model.network)
+                guard changeScript != nil else {
                     if let changeVault { model.discardUnfundedVault(changeVault.id) }
-                    phase = .form
+                    failedMessage = "Vault \(index + 1) of \(plan.count): could not build the change address."
+                    phase = .failed
                     return
-                default:
-                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
+            }
+            guard let job = PQSBC.buildJob(secret: secret, fundingTxid: fundingTxid,
+                                           fundingVout: UInt32(fundingVout), fundingAmount: fundingAmount,
+                                           destScript: destScript, destAmount: alloc.destAmount,
+                                           changeScript: changeScript, changeAmount: alloc.changeAmount,
+                                           sequence: sequence) else {
+                if let changeVault { model.discardUnfundedVault(changeVault.id) }
+                failedMessage = "Vault \(index + 1) of \(plan.count): could not build the solver job."
+                phase = .failed
+                return
+            }
+            let result = await solver.solveAndSign(job: job) { locktime in
+                PQSBC.signSpend(secret: secret, fundingTxid: fundingTxid,
+                                fundingVout: UInt32(fundingVout), fundingAmount: fundingAmount,
+                                destScript: destScript, destAmount: alloc.destAmount,
+                                changeScript: changeScript, changeAmount: alloc.changeAmount,
+                                sequence: sequence, locktime: locktime)?.hexString
+            }
+            switch result {
+            case .failure(let message):
+                if let changeVault { model.discardUnfundedVault(changeVault.id) }
+                if message == "Solve cancelled." && sentResults.isEmpty {
+                    phase = .form
+                    model.lastError = "Send cancelled. Nothing was broadcast."
+                } else {
+                    failedMessage = "Vault \(index + 1) of \(plan.count) \(message == "Solve cancelled." ? "was cancelled" : "failed: \(message)")" +
+                        (sentResults.isEmpty ? "" : " The vaults before it already went out — see above.")
+                    phase = .failed
+                }
+                return
+            case .success(let rawHex):
+                phase = .broadcasting
+                do {
+                    let txid = try await ExplorerAPI.broadcast(rawHex: rawHex, network: model.network)
+                    if let idx = model.store.vaults.firstIndex(where: { $0.id == vault.id }) {
+                        model.store.vaults[idx].isSpent = true
+                        model.store.vaults[idx].spendTxid = txid
+                        model.store.vaults[idx].fundingAmount = 0
+                    }
+                    if let changeVault, let idx = model.store.vaults.firstIndex(where: { $0.id == changeVault.id }) {
+                        model.store.vaults[idx].fundingTxid = txid
+                        model.store.vaults[idx].fundingVout = 1
+                        model.store.vaults[idx].fundingAmount = alloc.changeAmount
+                        model.store.vaults[idx].isChange = true
+                        model.store.vaults[idx].fundingConfirmed = false
+                        model.store.vaults[idx].confirmedAmount = 0
+                        model.store.vaults[idx].unconfirmedAmount = alloc.changeAmount
+                    }
+                    model.store.history.append(HistoryEntry(id: UUID(), date: Date(), kind: "send", txid: txid,
+                                                            amountLitoshis: alloc.destAmount,
+                                                            note: "PQSB level-80 spend, vault \(index + 1) of \(plan.count), fee \(PQSBC.fee) litoshis"))
+                    model.saveStore()
+                    sentResults.append(SentResult(txid: txid, amount: alloc.destAmount))
+                    phase = .solving
+                } catch {
+                    if let changeVault { model.discardUnfundedVault(changeVault.id) }
+                    failedMessage = "Vault \(index + 1) of \(plan.count): the spend was signed but the broadcast failed: \(error.localizedDescription). The vault is still funded — retry it."
+                    phase = .failed
+                    return
                 }
             }
         }
-    }
-
-    private func broadcast(rawHex: String, vault: Vault, amount: Int64, changeVault: Vault?, changeAmount: Int64) async {
-        phase = .broadcasting
-        do {
-            let txid = try await ExplorerAPI.broadcast(rawHex: rawHex, network: model.network)
-            if let index = model.store.vaults.firstIndex(where: { $0.id == vault.id }) {
-                model.store.vaults[index].isSpent = true
-                model.store.vaults[index].spendTxid = txid
-                model.store.vaults[index].fundingAmount = 0
-            }
-            if let changeVault, let index = model.store.vaults.firstIndex(where: { $0.id == changeVault.id }) {
-                model.store.vaults[index].fundingTxid = txid
-                model.store.vaults[index].fundingVout = 1
-                model.store.vaults[index].fundingAmount = changeAmount
-                model.store.vaults[index].isChange = true
-                // Change starts unconfirmed: the background refresh
-                // confirms it (and tracks the vault) once a block
-                // includes the spend.
-                model.store.vaults[index].fundingConfirmed = false
-                model.store.vaults[index].confirmedAmount = 0
-                model.store.vaults[index].unconfirmedAmount = changeAmount
-            }
-            model.store.history.append(HistoryEntry(id: UUID(), date: Date(), kind: "send", txid: txid,
-                                                    amountLitoshis: amount,
-                                                    note: "PQSB level-80 spend, fee \(PQSBC.fee) litoshis"))
-            model.saveStore()
-            broadcastTxid = txid
-            resultMessage = "Sent \(LTC.format(amount)) via a level-80 PQSB spend. The vault is retired; the change, if any, is in a fresh vault."
-            phase = .done
-            Task { await model.refreshBalances() }
-        } catch {
-            // Nothing broadcast: the vault is still funded, and the
-            // change vault created for this send never received funds,
-            // so discard it instead of leaving a phantom vault behind.
-            if let changeVault { model.discardUnfundedVault(changeVault.id) }
-            resultMessage = "The spend was signed but the broadcast failed: \(error.localizedDescription). The raw transaction was not sent; try again. (If the explorer shows the transaction, it did go out.)"
-            phase = .failed
-        }
+        let totalSent = sentResults.reduce(Int64(0)) { $0 + $1.amount }
+        resultMessage = "Sent \(LTC.format(totalSent)) in \(sentResults.count) PQSB transaction\(sentResults.count == 1 ? "" : "s"). Change, if any, is in fresh vaults."
+        phase = .done
+        Task { await model.refreshBalances() }
     }
 }
 
@@ -649,62 +854,56 @@ struct HistoryView: View {
     var body: some View {
         NavigationView {
             List {
-                Section("Vaults") {
-                    if model.store.vaults.isEmpty {
-                        Text("No vaults yet.")
-                            .foregroundColor(.secondary)
-                    }
-                    ForEach(model.store.vaults) { vault in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(vault.address)
-                                .font(.system(.callout, design: .monospaced))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Text("\(LTC.format(vault.balanceLitoshis)) • \(vault.statusLabel)")
-                                .font(.callout)
-                                .foregroundColor(.secondary)
-                            if let fundingTxid = vault.fundingTxid {
-                                Link("Funding \(fundingTxid.prefix(12))…",
-                                     destination: ExplorerAPI.explorerTxURL(txid: fundingTxid, network: model.network))
-                                    .font(.caption)
-                            }
-                            if let spendTxid = vault.spendTxid {
-                                Link("Spend \(spendTxid.prefix(12))…",
-                                     destination: ExplorerAPI.explorerTxURL(txid: spendTxid, network: model.network))
-                                    .font(.caption)
-                            }
-                            if let checked = vault.lastCheckedAt {
-                                Text("Last checked \(checked, style: .relative) ago")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-                    }
-                }
                 Section("Sends") {
                     if model.store.history.isEmpty {
                         Text("No sends yet.")
                             .foregroundColor(.secondary)
                     }
                     ForEach(model.store.history.reversed()) { entry in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text(entry.kind.capitalized)
-                            Spacer()
-                            Text(LTC.format(entry.amountLitoshis))
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Sent")
+                                Spacer()
+                                Text("−\(LTC.format(entry.amountLitoshis))")
+                                    .bold()
+                            }
+                            Link(shortTxid(entry.txid),
+                                 destination: ExplorerAPI.explorerTxURL(txid: entry.txid, network: model.network))
+                                .font(.system(.caption, design: .monospaced))
+                            Text(entry.note)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            Text(entry.date, style: .date)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
                         }
-                        Text(entry.txid)
-                            .font(.system(.caption, design: .monospaced))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Text(entry.note)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                        Text(entry.date, style: .date)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
                     }
                 }
+                Section("Receives") {
+                    let received = model.store.vaults.filter { $0.fundingTxid != nil && ($0.fundingAmount ?? 0) > 0 }
+                    if received.isEmpty {
+                        Text("No receives yet.")
+                            .foregroundColor(.secondary)
+                    }
+                    ForEach(received) { vault in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Received")
+                                Spacer()
+                                Text("+\(LTC.format(vault.fundingAmount ?? 0))")
+                                    .bold()
+                                    .foregroundColor(.green)
+                            }
+                            Text(shortAddress(vault.address))
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundColor(.secondary)
+                            if let fundingTxid = vault.fundingTxid {
+                                Link("Funding: \(shortTxid(fundingTxid))",
+                                     destination: ExplorerAPI.explorerTxURL(txid: fundingTxid, network: model.network))
+                                    .font(.caption)
+                            }
+                        }
+                    }
                 }
             }
             .navigationTitle("History")
@@ -712,9 +911,9 @@ struct HistoryView: View {
     }
 }
 
-// MARK: - About / settings
+// MARK: - Settings (vaults hidden here, under Advanced)
 
-struct AboutView: View {
+struct SettingsView: View {
     @ObservedObject var model: WalletModel
     @State private var faceIDMessage: String?
 
@@ -748,13 +947,66 @@ struct AboutView: View {
                         .font(.callout)
                         .foregroundColor(.secondary)
                 }
+                Section("Advanced") {
+                    NavigationLink("Vaults") { VaultsView(model: model) }
+                    Text("Vaults are the one-use PQSB locks your funds sit in. They are managed automatically — you normally never need to look at them.")
+                        .font(.callout)
+                        .foregroundColor(.secondary)
+                }
                 Section("What this is") {
-                    Text("A Litecoin wallet where every send is a level-80 PQSB spend: the funds sit in a hash-based vault, and spending means solving a puzzle on this phone (about 4 billion tries on average) and revealing the secret numbers. Vaults are auto-managed in the background: the app checks every vault against the explorer when it opens and while it is suspended, retires spent vaults, tracks change vaults, and always offers a fresh address for each receive. The Balance tab shows one total — confirmed and unconfirmed (pending) separately. No private server is involved — the phone talks only to public Litecoin explorer APIs for balances and broadcast.")
+                    Text("A Litecoin wallet where every send is a level-80 PQSB spend: the funds sit in hash-based vaults, and spending means solving a puzzle on this phone and revealing the secret numbers. A send can use several vaults when one is not enough — each vault is its own transaction, with its own fee and its own solve. Vaults are auto-managed in the background: the app checks every vault against the explorer when it opens and while it is suspended, retires spent vaults, tracks change vaults, and always offers a fresh address for each receive. The Home screen shows one total — confirmed and unconfirmed (pending) separately. No private server is involved — the phone talks only to public Litecoin explorer APIs for balances and broadcast.")
                     Text("Honest limits: PQSB is experimental, unaudited research with no machine-checked proof. It is quantum-resistant, not uncrackable and not quantum-proof. The puzzle mechanism itself uses ECDSA verification to read the transaction — there is a normal ECDSA signature in every PQSB spend. Grover's algorithm would in theory square-root a brute-force search, so the 2^-80 figure is classical. Never put in more than you can afford to lose.")
-                    Text("Each vault is one-use. The solve takes minutes, the phone gets warm, and a send cannot be fee-bumped once broadcast. Version 0.1.0 — all local.")
+                    Text("Each vault is one-use. The solve takes time, the phone gets warm, and a send cannot be fee-bumped once broadcast. Version 0.2.0 — all local.")
                 }
             }
-            .navigationTitle("About")
+            .navigationTitle("Settings")
         }
+    }
+}
+
+// MARK: - Vaults (Advanced, hidden from Home)
+
+struct VaultsView: View {
+    @ObservedObject var model: WalletModel
+
+    var body: some View {
+        List {
+            Section {
+                Text("Every vault holds one UTXO and is spent once, then retired. You do not need to manage these — the app does it automatically. They are listed here so you can check an address or a transaction.")
+                    .font(.callout)
+                    .foregroundColor(.secondary)
+            }
+            Section("Vaults") {
+                if model.store.vaults.isEmpty {
+                    Text("No vaults yet.")
+                        .foregroundColor(.secondary)
+                }
+                ForEach(model.store.vaults) { vault in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(shortAddress(vault.address))
+                            .font(.system(.callout, design: .monospaced))
+                        Text("\(LTC.format(vault.balanceLitoshis)) • \(vault.statusLabel)")
+                            .font(.callout)
+                            .foregroundColor(.secondary)
+                        if let fundingTxid = vault.fundingTxid {
+                            Link("Funding \(shortTxid(fundingTxid))",
+                                 destination: ExplorerAPI.explorerTxURL(txid: fundingTxid, network: model.network))
+                                .font(.caption)
+                        }
+                        if let spendTxid = vault.spendTxid {
+                            Link("Spend \(shortTxid(spendTxid))",
+                                 destination: ExplorerAPI.explorerTxURL(txid: spendTxid, network: model.network))
+                                .font(.caption)
+                        }
+                        if let checked = vault.lastCheckedAt {
+                            Text("Last checked \(checked, style: .relative) ago")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Vaults")
     }
 }

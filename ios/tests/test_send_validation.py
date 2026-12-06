@@ -213,11 +213,15 @@ check("no vault claims the sum of both UTXOs", amounts == [1_072_000, 5_010_000]
 check("each vault's funding is its own single UTXO",
       all(v["fundingAmount"] in (5_010_000, 1_072_000) for v in vaults))
 
-# The same 6,000,000 send is now refused before solving.
+# The same 6,000,000 send is refused by the OLD single-vault guard
+# (this mirror, kept as a regression check for that guard). Since
+# Dec 6 the app no longer refuses it: MultiVaultPlanner splits it
+# across both vaults — see test_multi_vault_send.py, where the exact
+# Dec 5 numbers now plan as 5,008,000 + 992,000 with 78,000 change.
 ok, err, used = validate_send(vaults, "v", 6_000_000)
-check("exact Dec 5 send is refused before solving", ok is False, err)
-check("refusal names the single-vault limit", "single vault" in err, err)
-check("refusal reports the largest single vault (5,010,000)",
+check("old single-vault guard refuses the exact Dec 5 send", ok is False, err)
+check("old refusal names the single-vault limit", "single vault" in err, err)
+check("old refusal reports the largest single vault (5,010,000)",
       "5010000" in err, err)
 
 # Refresh is idempotent: a second refresh creates no duplicates.
@@ -331,20 +335,25 @@ check("refresh picks one UTXO per vault (largest / tracked)",
 check("live UTXO re-validation exists and is called before solving",
       "func validateFundingUTXO" in wallet_core
       and "await model.validateFundingUTXO(vault)" in content)
-check("auto-select of a covering vault exists",
+# Superseded Dec 6 by multi-vault sends (see test_multi_vault_send.py):
+# a send above the largest single vault now WORKS by spending several
+# vaults, each its own PQSB transaction. The old single-vault
+# auto-select/refusal is replaced by the planner.
+check("multi-vault planner is used by Send (supersedes vaultCovering)",
       "func vaultCovering" in wallet_core
-      and "model.vaultCovering(amount:" in content)
-check("no-single-vault refusal names the limit",
-      "No single vault holds enough" in content
-      and "largestSingleVaultBalance" in content)
-check("amount + change + fee == funding invariant before building",
-      "amount + changeAmount + fee == fundingAmount" in content)
+      and "MultiVaultPlanner.plan(amount:" in content)
+check("insufficient-amount refusal names the max sendable amount",
+      "Max send is" in content
+      and "maxSendable" in content)
+check("per-vault amount + change + fee == funding invariant in planner",
+      "a.destAmount + a.changeAmount + PQSBC.fee == funding" in wallet_core)
 check("change vault discarded on solve failure / cancel / broadcast failure",
       content.count("discardUnfundedVault(changeVault.id)") >= 3)
-check("Send shows the max sendable amount for the vault in use",
-      "Max send:" in content)
-check("Balance and Send state the single-vault limit",
-      "a single send can only spend one vault" in content.lower())
+check("Send shows the max sendable amount (MAX button)",
+      "MAX" in content and "Max send:" in content)
+check("Send states that a send can use several vaults",
+      "several vaults" in content.lower()
+      and "each vault is its own transaction" in content.lower())
 check("no 'quantum-proof' / 'uncrackable' wording in the fix",
       "quantum-proof" not in wallet_core.lower().replace("not quantum-proof", "")
       and "uncrackable" not in wallet_core.lower().replace("not uncrackable", ""))
