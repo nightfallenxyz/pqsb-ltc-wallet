@@ -6,3 +6,14 @@ __pycache__/
 *.enc.json
 vaults*.json
 *.log
+.venv/
+# Built / generated artifacts: never commit these.
+*.ipa
+*.hex
+lock.json
+jobs.json
+# Compiled C host-test binaries (built from ios/PQSBCore/tests/*.c).
+ios/PQSBCore/tests/test_lock
+ios/PQSBCore/tests/test_solver
+ios/PQSBCore/tests/test_wallet
+ios/PQSBCore/tests/test_max_sign

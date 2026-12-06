@@ -491,9 +491,14 @@ struct SendView: View {
     private var sendForm: some View {
         Text("Send Litecoin")
             .font(.title2).bold()
-        if model.fundedVaults.isEmpty {
-            Text("No funds yet. Receive Litecoin first, then come back here.")
-                .foregroundColor(.secondary)
+        if model.spendableVaults.isEmpty {
+            if model.fundedVaults.isEmpty {
+                Text("No funds yet. Receive Litecoin first, then come back here.")
+                    .foregroundColor(.secondary)
+            } else {
+                Text("Your funds are still confirming — only confirmed vaults can be spent. Wait for a block, then come back here.")
+                    .foregroundColor(.secondary)
+            }
         } else {
             VStack(alignment: .leading, spacing: 12) {
                 Text("To")
@@ -517,7 +522,8 @@ struct SendView: View {
                     .buttonStyle(.bordered)
                     .tint(litecoinBlue)
                 }
-                Text("Available: \(LTC.format(model.totalBalance))" +
+                Text("Available to send (confirmed): \(LTC.format(model.confirmedBalance))" +
+                     (model.unconfirmedBalance > 0 ? " • Pending: \(LTC.format(model.unconfirmedBalance))" : "") +
                      (maxSend.vaultCount > 0 ? " • Max send: \(LTC.format(maxSend.amount))" : ""))
                     .font(.callout)
                     .foregroundColor(.secondary)
@@ -614,11 +620,11 @@ struct SendView: View {
         Group {
             Text("Solving the PQSB puzzle on this phone")
                 .font(.headline)
-            Text("Vault \(currentVaultIndex) of \(totalVaults)")
+            Text("Vault \(currentVaultIndex) of \(totalVaults) • sequence \(solver.currentSequence)")
                 .font(.callout)
                 .foregroundColor(.secondary)
             ProgressView(value: solver.progress)
-            Text("\(solver.searched.formatted()) / \(solver.total.formatted()) tries")
+            Text("\(solver.searched.formatted()) / \(solver.total.formatted()) tries in this sequence")
                 .font(.callout)
                 .foregroundColor(.secondary)
             Text("Elapsed: \(Int(solver.elapsed))s" + (solver.triesPerSecond > 0 ? "  •  \(Int(solver.triesPerSecond / 1_000_000))M tries/s" : ""))
@@ -629,7 +635,7 @@ struct SendView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
-            Text("On this iPhone a full level-80 solve took about 10 seconds — but one solve can be a lucky low-try draw, and a later solve can take much longer. Do not close the app while it solves. If it is killed, you can resume from where it stopped. A solution the solver finds does not always pass verification — if one doesn't, the app keeps searching past it automatically, so a solve can take a little longer.")
+            Text("A real level-80 solve takes minutes, not seconds — the puzzle needs about 3.7 billion tries on average, and desktop solves took 162–806 s. (The ~10 s iPhone solve seen in December was an all-59 test-limits vault, which needs only ~221 tries — not representative.) Do not close the app while it solves. If it is killed, retrying the same send resumes from where it stopped. A solution the solver finds does not always pass verification — if one doesn't, the app keeps searching past it automatically, so a solve can take a little longer.")
                 .font(.callout)
                 .foregroundColor(.secondary)
             Button("Cancel send") {
@@ -724,7 +730,9 @@ struct SendView: View {
     /// stops the sequence, stays funded, and is reported as failed
     /// with the reason, so the user can retry just the remainder.
     /// A change vault is created per vault before its solve, and
-    /// discarded if that vault's send never broadcasts.
+    /// discarded if that vault's send never broadcasts — unless the
+    /// broadcast actually went out (see the outspend check below),
+    /// in which case the change vault is KEPT and funded by it.
     private func executeSend(plan: [VaultAllocation]) async {
         guard let destScript = PQSBC.script(for: pendingDestination, network: model.network) else {
             model.lastError = "Check the destination address."
@@ -734,7 +742,6 @@ struct SendView: View {
         sentResults = []
         failedMessage = nil
         totalVaults = plan.count
-        let sequence: UInt32 = 2_147_483_649
         for (index, alloc) in plan.enumerated() {
             currentVaultIndex = index + 1
             let vault = alloc.vault
@@ -749,9 +756,17 @@ struct SendView: View {
             // Live check against the explorer, right before solving:
             // the funding UTXO must still exist and be exactly the
             // cached value. A stale balance must never reach the solver.
-            guard await model.validateFundingUTXO(vault) else {
+            // An unreachable explorer is an outage, not changed funding.
+            switch await model.validateFundingUTXO(vault) {
+            case .ok:
+                break
+            case .changed:
                 await model.refreshBalances()
                 failedMessage = "Vault \(index + 1) of \(plan.count): its funding changed — balances were refreshed. Retry the send; the vaults before it, if any, already went out."
+                phase = .failed
+                return
+            case .unreachable:
+                failedMessage = "Vault \(index + 1) of \(plan.count): the explorer could not be reached, so the funding could not be checked. Nothing was broadcast for this vault — check your connection and retry; the vaults before it, if any, already went out."
                 phase = .failed
                 return
             }
@@ -778,22 +793,23 @@ struct SendView: View {
                     return
                 }
             }
-            guard let job = PQSBC.buildJob(secret: secret, fundingTxid: fundingTxid,
-                                           fundingVout: UInt32(fundingVout), fundingAmount: fundingAmount,
-                                           destScript: destScript, destAmount: alloc.destAmount,
-                                           changeScript: changeScript, changeAmount: alloc.changeAmount,
-                                           sequence: sequence) else {
-                if let changeVault { model.discardUnfundedVault(changeVault.id) }
-                failedMessage = "Vault \(index + 1) of \(plan.count): could not build the solver job."
-                phase = .failed
-                return
-            }
-            let result = await solver.solveAndSign(job: job) { locktime in
+            let limits = vault.effectiveLimits
+            let templateKey = "\(vault.id.uuidString)-\(pendingDestination)-\(alloc.destAmount)-\(alloc.changeAmount)-\(changeVault?.address ?? "nochange")"
+            // One job per sequence number; real level 80 needs ~3.7B
+            // tries against 2^29 per sequence, so the solver advances
+            // through sequences until a HIT signs (see SolveEngine).
+            let result = await solver.solveAndSignSequences(templateKey: templateKey, jobBuilder: { sequence in
+                PQSBC.buildJob(secret: secret, fundingTxid: fundingTxid,
+                               fundingVout: UInt32(fundingVout), fundingAmount: fundingAmount,
+                               destScript: destScript, destAmount: alloc.destAmount,
+                               changeScript: changeScript, changeAmount: alloc.changeAmount,
+                               sequence: 0x80000000 | sequence, limits: limits)
+            }) { sequence, locktime in
                 let (raw, rc) = PQSBC.signSpendDetailed(secret: secret, fundingTxid: fundingTxid,
                                 fundingVout: UInt32(fundingVout), fundingAmount: fundingAmount,
                                 destScript: destScript, destAmount: alloc.destAmount,
                                 changeScript: changeScript, changeAmount: alloc.changeAmount,
-                                sequence: sequence, locktime: locktime)
+                                sequence: 0x80000000 | sequence, locktime: locktime, limits: limits)
                 switch rc {
                 case 0:
                     return raw.map { SignOutcome.signed($0.hexString) } ?? .failed("Signing returned success but no transaction. Nothing was broadcast; the vault is still funded.")
@@ -822,30 +838,47 @@ struct SendView: View {
                 }
                 return
             case .success(let rawHex):
+                // Post-solve re-validation (TOCTOU): the funding UTXO
+                // must still be exactly as cached right before
+                // broadcast. If it changed during the minutes-long
+                // solve, the signed tx is stale — do not broadcast it.
+                switch await model.validateFundingUTXO(vault) {
+                case .ok:
+                    break
+                case .changed:
+                    if let changeVault { model.discardUnfundedVault(changeVault.id) }
+                    await model.refreshBalances()
+                    failedMessage = "Vault \(index + 1) of \(plan.count): its funding changed during the solve — balances were refreshed. Nothing was broadcast for this vault; retry the send."
+                    phase = .failed
+                    return
+                case .unreachable:
+                    if let changeVault { model.discardUnfundedVault(changeVault.id) }
+                    failedMessage = "Vault \(index + 1) of \(plan.count): the explorer could not be reached after the solve, so the funding could not be re-checked. Nothing was broadcast for this vault — check your connection and retry."
+                    phase = .failed
+                    return
+                }
                 phase = .broadcasting
                 do {
                     let txid = try await ExplorerAPI.broadcast(rawHex: rawHex, network: model.network)
-                    if let idx = model.store.vaults.firstIndex(where: { $0.id == vault.id }) {
-                        model.store.vaults[idx].isSpent = true
-                        model.store.vaults[idx].spendTxid = txid
-                        model.store.vaults[idx].fundingAmount = 0
-                    }
-                    if let changeVault, let idx = model.store.vaults.firstIndex(where: { $0.id == changeVault.id }) {
-                        model.store.vaults[idx].fundingTxid = txid
-                        model.store.vaults[idx].fundingVout = 1
-                        model.store.vaults[idx].fundingAmount = alloc.changeAmount
-                        model.store.vaults[idx].isChange = true
-                        model.store.vaults[idx].fundingConfirmed = false
-                        model.store.vaults[idx].confirmedAmount = 0
-                        model.store.vaults[idx].unconfirmedAmount = alloc.changeAmount
-                    }
-                    model.store.history.append(HistoryEntry(id: UUID(), date: Date(), kind: "send", txid: txid,
-                                                            amountLitoshis: alloc.destAmount,
-                                                            note: "PQSB level-80 spend, vault \(index + 1) of \(plan.count), fee \(PQSBC.fee) litoshis"))
-                    model.saveStore()
+                    recordBroadcast(vault: vault, changeVault: changeVault, alloc: alloc, txid: txid, index: index)
                     sentResults.append(SentResult(txid: txid, amount: alloc.destAmount))
                     phase = .solving
                 } catch {
+                    // Broadcast ambiguity: both routes failed, but the
+                    // transaction may still have gone out (e.g. XChain
+                    // accepted it and its response was unparseable, so
+                    // the litecoinspace retry failed "already in
+                    // mempool"). Check the chain before reporting
+                    // failure: if the funding UTXO is now spent, the
+                    // spend IS out — record it as a success, keep the
+                    // change vault, and never retry (a retry would
+                    // conflict with the tx already out).
+                    if let txid = await model.checkSpendBroadcast(fundingTxid: fundingTxidHex, fundingVout: fundingVout, network: model.network) {
+                        recordBroadcast(vault: vault, changeVault: changeVault, alloc: alloc, txid: txid, index: index)
+                        sentResults.append(SentResult(txid: txid, amount: alloc.destAmount))
+                        phase = .solving
+                        continue
+                    }
                     if let changeVault { model.discardUnfundedVault(changeVault.id) }
                     failedMessage = "Vault \(index + 1) of \(plan.count): the spend was signed but the broadcast failed: \(error.localizedDescription). The vault is still funded — retry it."
                     phase = .failed
@@ -857,6 +890,33 @@ struct SendView: View {
         resultMessage = "Sent \(LTC.format(totalSent)) in \(sentResults.count) PQSB transaction\(sentResults.count == 1 ? "" : "s"). Change, if any, is in fresh vaults."
         phase = .done
         Task { await model.refreshBalances() }
+    }
+
+    /// Record a broadcast spend: retire the spent vault, fund the
+    /// change vault from the spend's change output, add history.
+    /// Called both on a clean broadcast return and when the outspend
+    /// check proves a "failed" broadcast actually went out. The
+    /// funding UTXO was re-validated immediately before broadcast
+    /// (see executeSend); this records the outcome.
+    private func recordBroadcast(vault: Vault, changeVault: Vault?, alloc: VaultAllocation, txid: String, index: Int) {
+        if let idx = model.store.vaults.firstIndex(where: { $0.id == vault.id }) {
+            model.store.vaults[idx].isSpent = true
+            model.store.vaults[idx].spendTxid = txid
+            model.store.vaults[idx].fundingAmount = 0
+        }
+        if let changeVault, let idx = model.store.vaults.firstIndex(where: { $0.id == changeVault.id }) {
+            model.store.vaults[idx].fundingTxid = txid
+            model.store.vaults[idx].fundingVout = 1
+            model.store.vaults[idx].fundingAmount = alloc.changeAmount
+            model.store.vaults[idx].isChange = true
+            model.store.vaults[idx].fundingConfirmed = false
+            model.store.vaults[idx].confirmedAmount = 0
+            model.store.vaults[idx].unconfirmedAmount = alloc.changeAmount
+        }
+        model.store.history.append(HistoryEntry(id: UUID(), date: Date(), kind: "send", txid: txid,
+                                                amountLitoshis: alloc.destAmount,
+                                                note: "PQSB level-80 spend, vault \(index + 1) of \(totalVaults), fee \(PQSBC.fee) litoshis"))
+        model.saveStore()
     }
 }
 

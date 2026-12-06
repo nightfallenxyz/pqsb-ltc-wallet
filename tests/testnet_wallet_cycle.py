@@ -20,6 +20,7 @@ Cycle:
 Results written to testnet_results.json next to this file.
 REGTEST ONLY in the sense of testnet coins — no mainnet, no real LTC.
 """
+import hashlib
 import json
 import os
 import subprocess
@@ -40,6 +41,10 @@ from qsb2.tx import segwit_address, script_of_address
 from tools.ltc_inscribe import build_commit
 
 PASSWORD = "testnet-wallet-test-password"
+# The server now requires a token on every /api call: the same
+# derivation as web/server.py (SHA-256 of "pqsb-api-token-v1:" + password).
+TOKEN = hashlib.sha256(
+    b"pqsb-api-token-v1:" + PASSWORD.encode()).hexdigest()
 API = "http://127.0.0.1:8765"
 XCHAIN = "https://encoder.xchain.io/TLTC/"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -76,7 +81,8 @@ def api(method, path, body=None):
     req = urllib.request.Request(
         API + path, method=method,
         data=json.dumps(body).encode() if body is not None else None,
-        headers={"Content-Type": "application/json"})
+        headers={"Content-Type": "application/json",
+                 "X-PQSB-Token": TOKEN})
     with urllib.request.urlopen(req, timeout=900) as r:
         return json.loads(r.read().decode())
 
@@ -149,13 +155,18 @@ def main():
         log(vault_funded=u)
         results["vault_funding_tx"]["confirmations"] = u["confirmations"]
         results["vault_funding_tx"]["block_height"] = u["height"]
-        sys.path.insert(0, WALLET)
-        from core.wallet_core import VaultStore
-        store = VaultStore(os.path.join(WALLET, "data", "vaults.json"))
-        vv = store.vaults[v["vault_id"]]
-        vv.status = "funded"; vv.funded_txid = txid
-        vv.funded_vout = int(u["vout"]); vv.amount_litoshi = 100_000
-        store.save()
+        # Mark the vault funded via the new funding scan (the real
+        # receive path), not a direct store edit: POST /api/refresh
+        # checks the explorer for UTXOs at the vault address.
+        scan = api("POST", "/api/refresh", {})
+        log(funding_scan=scan)
+        bal = api("GET", "/api/balance")
+        vv = next(x for x in bal["vaults"] if x["vault_id"] == v["vault_id"])
+        assert vv["status"] == "funded", vv
+        assert vv["amount_litoshi"] == 100_000, vv
+        assert vv["funding_confirmed"] is True, vv
+        assert bal["confirmed_litoshi"] >= 100_000, bal
+        results["vault_funding_tx"]["marked_funded_via"] = "POST /api/refresh"
 
         # 2. PQSB send with change via the wallet API.
         t0 = time.time()

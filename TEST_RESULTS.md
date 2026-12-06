@@ -1,11 +1,126 @@
 # Wallet build log — TEST RESULTS
 
-## Status: TESTED on regtest + testnet (2026-12-05)
+## Status: TESTED on regtest + testnet (2026-12-05), re-tested after the AES-GCM vault-store swap (2026-12-05)
 
 Both cycles were run with the real engine after Ash's go-ahead
 (2026-12-05 13:04 EST, and "ok make the wallet" after the OP_CHECKSIG
 investigation). No mainnet transaction was broadcast by this wallet;
 no real LTC moved.
+
+## MAX-send sign bug — root cause, fix, host verification (2026-12-06)
+
+Ash hit this on his real iPhone using MAX on the clean-wallet build:
+"Vault 1 of 4 failed: A solution was found, but signing it failed.
+Nothing was broadcast; the vault is still funded."
+
+- **Root cause (code, not a guess):** a solver HIT is not a signable
+  solution. The solver (kernel_pool / pool_candidate) only proves every
+  position has a candidate opening and a distinct placement exists. It
+  does not prove the pins can be met (picks_for) nor that the
+  arrangements left to a forger are within the cutoff — pqsb_try_tx()
+  enforces both, so pqsb_wallet_sign_spend() returns -2 at a locktime
+  the solver just reported as a HIT. The Python port's own search()
+  (qsb2/solver.py) handles exactly this: it checks every HIT with
+  try_tx + items_ok and SKIPS non-passing ones, continuing the search.
+  The iOS SolveEngine treated the first HIT as final. Change = 0 was
+  ruled out: test_wallet.c already signs a no-change level-80 spend,
+  and MAX allocations satisfy dest + change + fee == funding.
+- **Quantified:** Python sampling (p2wsh_pins.sample, n=79,h=9,k=4,
+  4000 runs) puts ~4.75% of solutions over the arrangements cutoff
+  alone (3810 at 120, rest at 240+), plus picks failures — roughly 1
+  in 20 solves fails on its first HIT; a 4-vault MAX send has ~18%
+  chance of hitting it on at least one vault.
+- **C host test** `ios/PQSBCore/tests/test_max_sign.c` (toy lock h=5,
+  k=2, n=79, vector `toy_vector.json`, where HITs are frequent):
+  spend A (MAX-like, funding 5,010,000, dest 5,008,000 to P2WSH,
+  change 0) — 20 HITs walked, 2 bad (sign rc -2), 18 good, 10.0%
+  bad-HIT rate, first bad HIT #2; spend B (dest 3,000,000, change
+  2,008,000) — 20 HITs, 2 bad, 18 good, 10.0%, first bad HIT #4.
+  Both: resume-past-a-bad-HIT reaches a good HIT and signs; signed
+  txs parse back with the right output counts/amounts (A: 1 output
+  5,008,000, raw 3,063 bytes; B: 2 outputs 3,000,000 + 2,008,000,
+  raw 3,106 bytes). **RESULT: ALL PASS** (~291 s total).
+- **Fix (iOS only):** `SignOutcome` in SolveEngine.swift; signing
+  returns the C return code (PQSBC.signSpendDetailed): 0 = signed,
+  -2 = HIT did not pass try_tx → skip and resume just past that
+  locktime (cap 10 skipped HITs), -3 = witness failed the C model →
+  terminal. ContentView maps rc -2 → .badHit, rc -3 → a model-check
+  failure message. Multi-vault failure reporting verified unchanged:
+  a vault failing first means nothing broadcast; a later vault
+  failing leaves earlier txids listed as sent.
+- **Python host test** `ios/tests/test_max_sign.py`: all 29 checks
+  pass (resume-loop mirror, MAX 4-vault plan with vault 1 change 0,
+  single-vault exact-amount change 0, failure-reporting model,
+  Swift source invariants). Existing Python tests re-run, all pass:
+  test_multi_vault_send, test_send_validation, test_vault_manager,
+  test_broadcast_request.
+
+## AES-GCM vault-store swap — re-test (2026-12-05, started 20:50 UTC regtest / 21:09 UTC testnet)
+The PC/web vault store (`core/vault_store.py`) was swapped from the
+PBKDF2 + HMAC stream cipher (v1) to AES-256-GCM (v2): same PBKDF2-HMAC-SHA256
+200,000-iteration derivation, now 32-byte key, fresh 96-bit nonce per
+save. `cryptography` 51.0.1 installed in `wallet/.venv`; the server
+finds it automatically (vault_store.py adds `.venv` to `sys.path` if
+needed) and `pc/run_pc.py` prefers `.venv/bin/python`. Store unit checks
+passed first: v2 round-trip, fresh nonce per save, wrong password
+rejected, tampered ciphertext rejected, a hand-built v1 blob still
+readable and upgraded to v2 on save. The live regtest/testnet stores
+were v2 (`cipher: aes-256-gcm`, 12-byte nonce) at run time.
+
+### Regtest — ALL STEPS PASSED (started 20:50:17 UTC)
+Driver: `tests/regtest_wallet_cycle.py` (fresh regtest node, wallet
+server on 127.0.0.1:8765, `.venv/bin/python`). Full log:
+`/tmp/regtest-cycle-aesgcm.log`; machine results:
+`tests/regtest_results.json`.
+
+- Exact send: vault funded 1,000,000 litoshis (funding tx
+  0245077d2570da4cb1c56a315f46cfe9b38df0f1b13f306f230fe3c8bd0adbaf:0),
+  PQSB spend 9621ab7faa4e612ca30229815c0f10b9b2ef8f4e6c0152635a36f4ab8f2df09e,
+  998,000 litoshis, fee 2,000, vsize 1,060, 51 witness items,
+  5,044,699,136 tries in 663 s (wall 676 s), testmempoolaccept allowed,
+  mined 1 confirmation (block 3c9830135d3d4874dc2bb90aea4caf62a0b9cc117cfadcfc4e26bf276c4cff03),
+  vault retired.
+- Change send: vault funded 1,000,000, send 500,000, change 498,000 to a
+  fresh vault rltc1q9rytexg92ecv5shyu866j0973hlwd5v4dhrg4k2hn68g2zn2mqfs45rdqh,
+  spend 5a9a500fc8e125bd14b72e2452d375e54f9f3e47d684e676dce00bf52809922d,
+  vsize 1,103, 1,936,719,872 tries in 255 s (wall 270 s),
+  testmempoolaccept allowed, mined 1 confirmation (block
+  395f20a962c7a55594513e1d0029dd3ee5f635a8577898325b72ce6ae0a20707),
+  change output verified on-chain (output 1 = 498,000 to the change
+  vault), change vault marked funded, balance 498,000 litoshis.
+- Cancel: send started then cancelled immediately; job ended "cancelled",
+  the solve still ran to completion but nothing was broadcast (txid not
+  in mempool), funding UTXO still unspent on-chain, vault still unspent.
+
+### Testnet — PASSED (started 21:09:16 UTC)
+Driver: `tests/testnet_wallet_cycle.py`, funded from the throwaway
+testnet key tltc1qme3c2xjt0pr5spz2wx88d948mhtra5rpsz69pt (UTXO
+f3c92651…:1, 889,260 litoshis). Full log: `/tmp/testnet-cycle-aesgcm.log`;
+machine results: `tests/testnet_results.json`.
+
+- Vault funding: 64f0aa837f88d220e12465758e8c11f5ad5b67fa46d9f1660bef3e904af12a84,
+  100,000 litoshis to fresh vault
+  tltc1qtyyu5er8e8g24tux426h37nuuuxajhe3a8nq83jgykrtdxmy8a8qhr87zk,
+  fee 370, vsize 153, confirmed block 5109060 (1 confirmation at check).
+- PQSB spend (with change): 6203e48ab5dcd174a2efa3ba224f831fe3c7d4e44304d3a433e1883d6d2c28d9,
+  50,000 litoshis to the funding address + 48,000 change to a fresh vault,
+  fee 2,000, vsize 1,103, 51 witness items,
+  1,256,194,048 tries in 162 s (wall 186 s — a fast solve; solve times
+  vary widely, see note below), broadcast via XChain encoder (TLTC),
+  confirmed in block 5109066.
+- Verification (two explorers, independent re-check after the run):
+  XChain get_utxos shows the spend's vout 0 = 50,000 to the funding
+  address and vout 1 = 48,000 to the change vault, both in block 5109066,
+  2 confirmations at re-check; BlockTailor testnet tx page shows the same
+  txid (11,342 bytes fetched, txid present on the page).
+  NOTE: `testnet_results.json`'s `destination_utxo` field again captured
+  the funding tx's own change UTXO (788,890, tx 64f0aa83…:1), not the
+  spend output — the spend output was verified separately as above.
+- Spent vault retired; change vault marked funded; wallet balance
+  48,000 testnet litoshis at end of the cycle.
+- Testnet vault data was wiped from `wallet/data/` after the cycle
+  (testnet-only secrets, test password). Wallet left in a clean state:
+  balance 0, no vaults.
 
 ## Regtest — ALL STEPS PASSED (2026-12-05, started 18:46:52 UTC)
 Driver: `tests/regtest_wallet_cycle.py` (fresh regtest node, wallet

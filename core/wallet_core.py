@@ -48,6 +48,12 @@ class VaultRecord:
     spent_by_txid: str | None = None
     created_at: float = field(default_factory=time.time)
     secret_ref: str = ""  # opaque reference, never a secret value
+    # Whether the funding UTXO is confirmed (in a block). Unconfirmed
+    # funding (a mempool spend's change, or an incoming payment not
+    # yet in a block) is pending, never spendable, and never counted
+    # in the confirmed balance. Set by the funding scan
+    # (POST /api/refresh) and by _check_confirmation.
+    funding_confirmed: bool = False
 
 
 @dataclass
@@ -75,14 +81,20 @@ class SendJob:
 
 
 def plan_send(vault: VaultRecord, destination: str, amount_litoshi: int,
-              fee_litoshi: int = PROVEN_FEE_LITOSHI) -> SendJob:
+              fee_litoshi: int = PROVEN_FEE_LITOSHI,
+              require_confirmed: bool = True) -> SendJob:
     """Validate a send against one vault and compute change.
 
     Change goes to a FRESH vault (created at broadcast time), never back to
-    the spent vault and never to a normal address.
+    the spent vault and never to a normal address. `require_confirmed`
+    is False only in demo mode (fake vaults are never on-chain).
     """
     if vault.status not in ("funded",):
         raise ValueError(f"vault {vault.vault_id} is {vault.status}, not funded")
+    if not vault.funding_confirmed and require_confirmed:
+        raise ValueError(
+            f"vault {vault.vault_id} funding is unconfirmed (mempool only); "
+            "wait for a block before spending it")
     if amount_litoshi <= 0:
         raise ValueError("amount must be positive")
     if amount_litoshi + fee_litoshi > vault.amount_litoshi:
@@ -90,6 +102,13 @@ def plan_send(vault: VaultRecord, destination: str, amount_litoshi: int,
             f"vault holds {vault.amount_litoshi} litoshis, need "
             f"{amount_litoshi + fee_litoshi} (amount + fee)")
     change = vault.amount_litoshi - amount_litoshi - fee_litoshi
+    # Dust rule, aligned with the iOS planner (1,000 litoshis): a
+    # change of 1..999 would be a dusty output. Refuse it here, before
+    # any change vault is created — the caller must adjust the amount.
+    if 0 < change < 1000:
+        raise ValueError(
+            f"change would be {change} litoshis (dust, under 1,000); "
+            "adjust the amount so the change is 0 or at least 1,000")
     return SendJob(job_id=str(uuid.uuid4()), vault_id=vault.vault_id,
                    destination=destination, amount_litoshi=amount_litoshi,
                    fee_litoshi=fee_litoshi, change_litoshi=change)
@@ -112,7 +131,11 @@ class VaultStore:
 
     def save(self) -> None:
         tmp = self.path + ".tmp"
-        with open(tmp, "w") as f:
+        # Temp file is created mode 0600 (not the 0644 default): the
+        # store holds vault metadata, and a world-readable temp copy
+        # would briefly expose it during the write.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
             json.dump([v.__dict__ for v in self.vaults.values()], f, indent=2)
         os.replace(tmp, self.path)
         os.chmod(self.path, 0o600)
@@ -129,6 +152,15 @@ class VaultStore:
     def balance_litoshi(self) -> int:
         return sum(v.amount_litoshi for v in self.vaults.values()
                    if v.status == "funded")
+
+    def balance_split_litoshi(self) -> tuple[int, int]:
+        """(confirmed, unconfirmed) funded balance. Only confirmed
+        funding is spendable; unconfirmed is pending."""
+        confirmed = sum(v.amount_litoshi for v in self.vaults.values()
+                        if v.status == "funded" and v.funding_confirmed)
+        unconfirmed = sum(v.amount_litoshi for v in self.vaults.values()
+                          if v.status == "funded" and not v.funding_confirmed)
+        return confirmed, unconfirmed
 
     def retire(self, vault_id: str, spent_by_txid: str) -> None:
         v = self.vaults[vault_id]

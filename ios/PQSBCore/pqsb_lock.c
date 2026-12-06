@@ -414,9 +414,19 @@ int pqsb_p2wsh_address(const char *network, const uint8_t *script, size_t script
 int pqsb_script_of_address(const char *addr, const char *network, uint8_t *out, size_t *out_len) {
     const char *hrp = strcmp(network, "main") == 0 ? "ltc" : strcmp(network, "test") == 0 ? "tltc" : "rltc";
     size_t alen = strlen(addr);
-    /* bech32 */
+    if (alen < 8 || alen > 90 || !out || !out_len) return 0;
+    /* bech32 / bech32m (BIP 173 / BIP 350). The checksum constant
+     * distinguishes them: polymod 1 is bech32, for witness version 0
+     * only; 0x2bc830a3 is bech32m, for versions 1..16 only. A version-0
+     * address with a bech32m checksum (or vice versa) is invalid.
+     * The witness program is 2..40 bytes, and 20 or 32 bytes for v0.
+     * The data part must hold at least the version byte + 6 checksum
+     * chars: without that guard, n5-7 underflows (size_t) and
+     * bech_bits reads out of bounds. */
     const char *sep = strrchr(addr, '1');
     if (sep && (size_t)(sep - addr) == strlen(hrp) && strncmp(addr, hrp, strlen(hrp)) == 0) {
+        size_t ndata = strlen(sep + 1);
+        if (ndata < 7 || ndata > 90) return 0;
         int vals[128]; int nv = 0;
         for (const char *c = hrp; *c; c++) vals[nv++] = (*c >> 5);
         vals[nv++] = 0;
@@ -425,17 +435,26 @@ int pqsb_script_of_address(const char *addr, const char *network, uint8_t *out, 
         for (const char *c = sep + 1; *c; c++) {
             const char *f = strchr(BECH32_CS, *c);
             if (!f) return 0;
+            if (n5 >= sizeof data5) return 0;
             data5[n5++] = (uint8_t)(f - BECH32_CS); vals[nv++] = (int)(f - BECH32_CS);
+            if (nv >= 128) return 0;
         }
-        if (bech_polymod(vals, nv) != 1) return 0;
+        uint32_t mod = bech_polymod(vals, nv);
+        if (mod != 1 && mod != 0x2bc830a3) return 0;
         int version = data5[0];
+        if (version < 0 || version > 16) return 0;
+        /* bech32 (1) goes with v0 only; bech32m (0x2bc830a3) with v1+. */
+        if ((version == 0) != (mod == 1)) return 0;
         uint8_t prog[40]; size_t plen = 0;
         if (!bech_bits(data5 + 1, n5 - 7, 5, 8, 0, prog, &plen)) return 0;
+        if (plen < 2 || plen > 40) return 0;
+        if (version == 0 && plen != 20 && plen != 32) return 0;
         out[0] = version == 0 ? 0x00 : (uint8_t)(0x50 + version);
         out[1] = (uint8_t)plen; memcpy(out + 2, prog, plen); *out_len = 2 + plen;
         (void)alen; return 1;
     }
     /* base58 */
+    if (alen > 35) return 0;
     uint8_t raw[25]; memset(raw, 0, sizeof raw);
     /* decode base58 into 25 bytes big-endian via repeated multiply */
     uint8_t big[32]; size_t blen = 0;
@@ -443,10 +462,10 @@ int pqsb_script_of_address(const char *addr, const char *network, uint8_t *out, 
         const char *f = strchr(B58, *c); if (!f) return 0;
         int v = (int)(f - B58); int carry = v;
         for (size_t i = 0; i < blen; i++) { int t = big[i] * 58 + carry; big[i] = (uint8_t)t; carry = t >> 8; }
-        while (carry) { big[blen++] = (uint8_t)carry; carry >>= 8; }
+        while (carry) { if (blen >= sizeof big) return 0; big[blen++] = (uint8_t)carry; carry >>= 8; }
     }
     int zeros = 0; while (addr[zeros] == '1') zeros++;
-    if (blen + zeros > 25) return 0;
+    if (blen + (size_t)zeros > 25) return 0;
     memset(raw, 0, 25);
     for (size_t i = 0; i < blen; i++) raw[24 - i] = big[i];
     uint8_t chk[32]; pqsb_sha256d(raw, 21, chk);

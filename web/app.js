@@ -1,11 +1,23 @@
 // PQSB Litecoin Wallet — UI logic. No secrets are ever displayed or logged.
 // Mobile / iOS: 16px inputs (no Safari zoom), 48px touch targets, safe-area
 // CSS in index.html, progress bar + cancel for the long level-80 solve.
+//
+// API token: the server requires X-PQSB-Token on every /api call. The PC
+// launcher opens the page with ?token=<token>; it is kept in
+// sessionStorage (not localStorage) and sent as a header on every call.
+// If the token is missing or wrong the API answers 401 and the UI says so.
 let currentJobId = null;
 let pollTimer = null;
 
+const urlToken = new URLSearchParams(window.location.search).get('token');
+if (urlToken) sessionStorage.setItem('pqsbApiToken', urlToken);
+const apiToken = () => sessionStorage.getItem('pqsbApiToken') || '';
+
 async function j(method, path, body) {
-  const r = await fetch(path, {method, headers: {'Content-Type': 'application/json'},
+  const headers = {'Content-Type': 'application/json'};
+  const token = apiToken();
+  if (token) headers['X-PQSB-Token'] = token;
+  const r = await fetch(path, {method, headers,
     body: body ? JSON.stringify(body) : undefined});
   const d = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
@@ -26,10 +38,21 @@ async function refresh() {
     const b = await j('GET', '/api/balance');
     document.getElementById('balance').textContent =
       `${b.balance_ltc} LTC (${b.balance_litoshi} litoshis) across ${b.vaults.length} vault(s). ` +
+      `Confirmed ${b.confirmed_litoshi} · pending ${b.unconfirmed_litoshi}. ` +
       (b.receive_addresses.length ? 'Receive: ' + b.receive_addresses.join(', ') : 'No active receive address yet.');
   } catch (e) { document.getElementById('status').textContent = 'Error: ' + e.message; }
 }
 document.getElementById('refresh').onclick = refresh;
+document.getElementById('scanFunding') && (document.getElementById('scanFunding').onclick = async () => {
+  const out = document.getElementById('receiveOut');
+  try {
+    const d = await j('POST', '/api/refresh', {});
+    out.textContent = 'Funding scan: ' + d.refreshed.length + ' vault(s) updated' +
+      (d.errors.length ? ' · ' + d.errors.length + ' check(s) failed (see log)' : '') +
+      ` · balance ${d.balance_litoshi} litoshis (confirmed ${d.confirmed_litoshi}, pending ${d.unconfirmed_litoshi}).`;
+    await refresh();
+  } catch (e) { out.textContent = 'Funding scan failed: ' + e.message; }
+});
 document.getElementById('receive').onclick = async () => {
   const out = document.getElementById('receiveOut');
   try { const d = await j('POST', '/api/receive', {network: 'main'});

@@ -73,6 +73,23 @@ struct Vault: Codable, Identifiable {
     var retiredIncomingAmount: Int64?
     /// True if this vault was created as change from a send.
     var isChange: Bool = false
+    /// The PQSB gate limits (D) this vault was built with, one per
+    /// position. Stored per vault because the secret blob carries no
+    /// limits, and the limits change the script and therefore the
+    /// address: the same secret under different limits is a different
+    /// vault. `nil` means LEGACY: every vault made before the 2026-12-06
+    /// fix was built with the all-59 TEST limits {59×9} by mistake
+    /// (forgery bound ~2^-56, owner tries ~221), and stays spendable
+    /// only under those limits. New vaults store the real level-80
+    /// limits {56,59,59,59,59,59,59,59,59} (forgery ~2^-80, owner
+    /// tries ~3.7B). Never re-derive a legacy vault's address or job
+    /// with the real limits.
+    var limits: [Int]?
+    /// The limits to use for this vault: its stored limits, or the
+    /// legacy all-59 limits for vaults made before the fix.
+    var effectiveLimits: [Int] { limits ?? PQSBC.limitsLegacy }
+    /// True if this vault is a pre-fix legacy (all-59) vault.
+    var isLegacyLimits: Bool { limits == nil }
 
     var balanceLitoshis: Int64 { isSpent ? 0 : (fundingAmount ?? 0) }
 
@@ -123,6 +140,16 @@ struct WalletStore: Codable {
     /// holds that one key). Per-vault salts would have made Face ID unable
     /// to decrypt later vaults.
     var salt: Data = Data()
+    /// Password verifier: the known plaintext
+    /// "pqsb-wallet-verifier-v1" encrypted with the store key. Unlock
+    /// ALWAYS checks this, even when the store has zero vaults — a
+    /// wrong password must never open an empty wallet (trial-decrypting
+    /// the first vault alone cannot check that case). Stores created
+    /// before this field existed get a verifier on their next
+    /// successful unlock (verified against a vault first, when one
+    /// exists); a store with no vaults and no verifier accepts the
+    /// password once and creates the verifier then.
+    var verifier: Data?
     /// The vault currently shown on the Receive tab. Always an unfunded,
     /// unspent vault: as soon as it is funded, a fresh one is generated
     /// and this moves to it, so the same receive address is never shown

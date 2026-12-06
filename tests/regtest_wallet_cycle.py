@@ -40,6 +40,10 @@ from qsb2.tx import parse_tx
 os.environ["LITECOIN_BIN"] = os.path.expanduser(
     "~/workspace/pqsb-ltc/litecoin-core-0.21.4/bin")
 PASSWORD = "regtest-wallet-test-password"
+# The server now requires a token on every /api call: the same
+# derivation as web/server.py (SHA-256 of "pqsb-api-token-v1:" + password).
+TOKEN = hashlib.sha256(
+    b"pqsb-api-token-v1:" + PASSWORD.encode()).hexdigest()
 API = "http://127.0.0.1:8765"
 RESULTS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                        "regtest_results.json")
@@ -54,7 +58,8 @@ def api(method, path, body=None):
     req = urllib.request.Request(
         API + path, method=method,
         data=json.dumps(body).encode() if body is not None else None,
-        headers={"Content-Type": "application/json"})
+        headers={"Content-Type": "application/json",
+                 "X-PQSB-Token": TOKEN})
     with urllib.request.urlopen(req, timeout=600) as r:
         return json.loads(r.read().decode())
 
@@ -100,6 +105,11 @@ def mark_funded(vault_id, txid, vout, amount):
     v.funded_txid = txid
     v.funded_vout = vout
     v.amount_litoshi = amount
+    # The funding tx is in a regtest block (fund_vault generates one),
+    # so this funding is confirmed: the send path requires confirmed
+    # funding, and the testnet driver proves the /api/refresh path
+    # instead of this direct store edit.
+    v.funding_confirmed = True
     store.save()
 
 
@@ -234,6 +244,23 @@ def main():
             raise SystemExit("cancelled job never finished its solve")
         assert job["status"] == "cancelled", job
         assert job.get("spend"), "cancelled job should still have solved (proof the solve ran)"
+        # Security fix: the signed hex must be deleted on cancel — the
+        # job keeps the txid (public once broadcast, and here never
+        # broadcast) but no raw hex, and the spend hex file is gone.
+        assert "hex" not in job["spend"], job
+        hex_path = os.path.join(WALLET, "data", "spends",
+                                f"spend-{job['spend']['txid']}.hex")
+        assert not os.path.exists(hex_path), hex_path
+        # And the vault must be restored to funded (not left "spending").
+        sys.path.insert(0, WALLET)
+        from core.wallet_core import VaultStore
+        store = VaultStore(os.path.join(WALLET, "data", "vaults.json"))
+        assert store.vaults[vd["vault_id"]].status == "funded", \
+            store.vaults[vd["vault_id"]]
+        # No orphan change vault may survive a cancelled send.
+        assert not any(
+            v.change_of == vd["vault_id"] for v in store.vaults.values()), \
+            [v.vault_id for v in store.vaults.values()]
         # Nothing was broadcast: the built txid is not in the mempool.
         assert job["spend"]["txid"] not in node.call("getrawmempool"), job
         # Vault D must still be unspent on-chain: its funding UTXO is

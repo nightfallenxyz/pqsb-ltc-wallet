@@ -113,29 +113,52 @@ enum PQSBC {
     static let jobStart: UInt32 = 500_000_000
     static let jobCount: UInt64 = 1 << 29
     static let fee: Int64 = 2_000
+    /// Real level-80 limits (qsb2/p2wsh_pins.py LEVELS[80]). Every new
+    /// vault uses these. See pqsb_wallet.h for why limits are per-vault.
+    static let limitsReal: [Int] = [56, 59, 59, 59, 59, 59, 59, 59, 59]
+    /// Legacy TEST limits (all 59). Every vault made before the
+    /// 2026-12-06 fix uses these; see Vault.effectiveLimits.
+    static let limitsLegacy: [Int] = [59, 59, 59, 59, 59, 59, 59, 59, 59]
+    /// The fee gate, in Swift as well as in the C core: a spend costs
+    /// exactly 2,000 litoshis. Anything else is refused before a job
+    /// is built or a signature attempted.
+    static func feeOK(funding: Int64, dest: Int64, change: Int64) -> Bool {
+        dest > 0 && change >= 0 && funding - dest - change == fee
+    }
 
-    /// Generate a fresh level-80 vault. Returns (address, secret blob).
-    static func newLock(network: PQSBNetwork) -> (address: String, secret: Data)? {
+    /// Generate a fresh level-80 vault (real limits). Returns
+    /// (address, secret blob, limits used).
+    static func newLock(network: PQSBNetwork) -> (address: String, secret: Data, limits: [Int])? {
         var addressBuf = [CChar](repeating: 0, count: 128)
         var secret = Data(count: Int(PQSB_WALLET_SECRET_LEN))
         var secretLen = 0
+        var cLimits = limitsReal.map { Int32($0) }
         let rc = secret.withUnsafeMutableBytes { secretPtr in
             network.cName.withCString { netPtr in
-                pqsb_wallet_new_lock(&addressBuf, addressBuf.count,
-                                     secretPtr.baseAddress!.assumingMemoryBound(to: UInt8.self),
-                                     &secretLen, netPtr)
+                cLimits.withUnsafeBufferPointer { limPtr in
+                    pqsb_wallet_new_lock_limits(&addressBuf, addressBuf.count,
+                                         secretPtr.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                                         &secretLen, netPtr, limPtr.baseAddress)
+                }
             }
         }
         guard rc == 0, secretLen == Int(PQSB_WALLET_SECRET_LEN) else { return nil }
-        return (String(cString: addressBuf), secret)
+        return (String(cString: addressBuf), secret, limitsReal)
     }
 
-    static func address(for secret: Data, network: PQSBNetwork) -> String? {
+    /// Rebuild a lock's address from its secret, under the given limits.
+    /// Callers MUST pass the vault's effectiveLimits — the plain
+    /// real-limits default would give a different address for a legacy
+    /// vault.
+    static func address(for secret: Data, network: PQSBNetwork, limits: [Int]) -> String? {
         var addressBuf = [CChar](repeating: 0, count: 128)
+        var cLimits = limits.map { Int32($0) }
         let rc = secret.withUnsafeBytes { secretPtr in
             network.cName.withCString { netPtr in
-                pqsb_wallet_lock_address(secretPtr.baseAddress!.assumingMemoryBound(to: UInt8.self),
-                                         secret.count, &addressBuf, addressBuf.count, netPtr)
+                cLimits.withUnsafeBufferPointer { limPtr in
+                    pqsb_wallet_lock_address_limits(secretPtr.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                                             secret.count, &addressBuf, addressBuf.count, netPtr, limPtr.baseAddress)
+                }
             }
         }
         guard rc == 0 else { return nil }
@@ -143,35 +166,43 @@ enum PQSBC {
     }
 
     /// Build the solver job for a spend template. `fundingTxid` is display order.
+    /// `limits` is the vault's effectiveLimits. The fee must be exactly
+    /// 2,000 litoshis (checked here and again in the C core).
     static func buildJob(secret: Data, fundingTxid: Data, fundingVout: UInt32, fundingAmount: Int64,
                          destScript: Data, destAmount: Int64,
                          changeScript: Data?, changeAmount: Int64,
-                         sequence: UInt32) -> Data? {
+                         sequence: UInt32, limits: [Int]) -> Data? {
+        guard feeOK(funding: fundingAmount, dest: destAmount, change: changeAmount) else { return nil }
         var job = Data(count: 16384)
         var jobLen = 0
         let jobCap = job.count // read before withUnsafeMutableBytes: Swift forbids touching `job` inside it
+        var cLimits = limits.map { Int32($0) }
         let rc = secret.withUnsafeBytes { secretPtr in
             fundingTxid.withUnsafeBytes { txidPtr in
                 destScript.withUnsafeBytes { destPtr in
                     job.withUnsafeMutableBytes { jobPtr in
-                        if let changeScript {
-                            return changeScript.withUnsafeBytes { changePtr in
-                                pqsb_wallet_build_job(
+                        cLimits.withUnsafeBufferPointer { limPtr in
+                            if let changeScript {
+                                return changeScript.withUnsafeBytes { changePtr in
+                                    pqsb_wallet_build_job_limits(
+                                        secretPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), secret.count,
+                                        txidPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), fundingVout, fundingAmount,
+                                        destPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), destScript.count, destAmount,
+                                        changePtr.baseAddress!.assumingMemoryBound(to: UInt8.self), changeScript.count, changeAmount,
+                                        sequence, jobStart, jobCount,
+                                        jobPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), jobCap, &jobLen,
+                                        limPtr.baseAddress)
+                                }
+                            } else {
+                                return pqsb_wallet_build_job_limits(
                                     secretPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), secret.count,
                                     txidPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), fundingVout, fundingAmount,
                                     destPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), destScript.count, destAmount,
-                                    changePtr.baseAddress!.assumingMemoryBound(to: UInt8.self), changeScript.count, changeAmount,
+                                    nil, 0, 0,
                                     sequence, jobStart, jobCount,
-                                    jobPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), jobCap, &jobLen)
+                                    jobPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), jobCap, &jobLen,
+                                    limPtr.baseAddress)
                             }
-                        } else {
-                            return pqsb_wallet_build_job(
-                                secretPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), secret.count,
-                                txidPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), fundingVout, fundingAmount,
-                                destPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), destScript.count, destAmount,
-                                nil, 0, 0,
-                                sequence, jobStart, jobCount,
-                                jobPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), jobCap, &jobLen)
                         }
                     }
                 }
@@ -202,49 +233,57 @@ enum PQSBC {
     static func signSpend(secret: Data, fundingTxid: Data, fundingVout: UInt32, fundingAmount: Int64,
                           destScript: Data, destAmount: Int64,
                           changeScript: Data?, changeAmount: Int64,
-                          sequence: UInt32, locktime: UInt32) -> Data? {
+                          sequence: UInt32, locktime: UInt32, limits: [Int]) -> Data? {
         signSpendDetailed(secret: secret, fundingTxid: fundingTxid, fundingVout: fundingVout,
                           fundingAmount: fundingAmount, destScript: destScript, destAmount: destAmount,
                           changeScript: changeScript, changeAmount: changeAmount,
-                          sequence: sequence, locktime: locktime).raw
+                          sequence: sequence, locktime: locktime, limits: limits).raw
     }
 
     /// Sign a spend, returning the C return code as well as the raw tx:
-    /// 0 = signed, -1 = bad arguments, -2 = no solution exists at this
-    /// locktime (the solver's HIT did not pass try_tx — pins unmet or
-    /// arrangements over the cutoff), -3 = the built witness failed the
-    /// C model. Only -2 means "skip this HIT and keep searching"; -1 and
-    /// -3 mean the spend template itself is wrong and resuming will not
-    /// help. See SignOutcome in SolveEngine.swift.
+    /// 0 = signed, -1 = bad arguments (including a fee other than
+    /// 2,000), -2 = no solution exists at this locktime (the solver's
+    /// HIT did not pass try_tx — pins unmet or arrangements over the
+    /// cutoff), -3 = the built witness failed the C model. Only -2
+    /// means "skip this HIT and keep searching"; -1 and -3 mean the
+    /// spend template itself is wrong and resuming will not help.
+    /// `limits` is the vault's effectiveLimits. See SignOutcome in
+    /// SolveEngine.swift.
     static func signSpendDetailed(secret: Data, fundingTxid: Data, fundingVout: UInt32, fundingAmount: Int64,
                           destScript: Data, destAmount: Int64,
                           changeScript: Data?, changeAmount: Int64,
-                          sequence: UInt32, locktime: UInt32) -> (raw: Data?, rc: Int32) {
+                          sequence: UInt32, locktime: UInt32, limits: [Int]) -> (raw: Data?, rc: Int32) {
+        guard feeOK(funding: fundingAmount, dest: destAmount, change: changeAmount) else { return (nil, -1) }
         var raw = Data(count: 8192)
         var rawLen = 0
         let rawCap = raw.count // read before withUnsafeMutableBytes: Swift forbids touching `raw` inside it
+        var cLimits = limits.map { Int32($0) }
         let rc = secret.withUnsafeBytes { secretPtr in
             fundingTxid.withUnsafeBytes { txidPtr in
                 destScript.withUnsafeBytes { destPtr in
                     raw.withUnsafeMutableBytes { rawPtr in
-                        if let changeScript {
-                            return changeScript.withUnsafeBytes { changePtr in
-                                pqsb_wallet_sign_spend(
+                        cLimits.withUnsafeBufferPointer { limPtr in
+                            if let changeScript {
+                                return changeScript.withUnsafeBytes { changePtr in
+                                    pqsb_wallet_sign_spend_limits(
+                                        secretPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), secret.count,
+                                        txidPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), fundingVout, fundingAmount,
+                                        destPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), destScript.count, destAmount,
+                                        changePtr.baseAddress!.assumingMemoryBound(to: UInt8.self), changeScript.count, changeAmount,
+                                        sequence, locktime,
+                                        rawPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), rawCap, &rawLen,
+                                        limPtr.baseAddress)
+                                }
+                            } else {
+                                return pqsb_wallet_sign_spend_limits(
                                     secretPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), secret.count,
                                     txidPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), fundingVout, fundingAmount,
                                     destPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), destScript.count, destAmount,
-                                    changePtr.baseAddress!.assumingMemoryBound(to: UInt8.self), changeScript.count, changeAmount,
+                                    nil, 0, 0,
                                     sequence, locktime,
-                                    rawPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), rawCap, &rawLen)
+                                    rawPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), rawCap, &rawLen,
+                                    limPtr.baseAddress)
                             }
-                        } else {
-                            return pqsb_wallet_sign_spend(
-                                secretPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), secret.count,
-                                txidPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), fundingVout, fundingAmount,
-                                destPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), destScript.count, destAmount,
-                                nil, 0, 0,
-                                sequence, locktime,
-                                rawPtr.baseAddress!.assumingMemoryBound(to: UInt8.self), rawCap, &rawLen)
                         }
                     }
                 }
@@ -291,7 +330,6 @@ enum BackgroundVaultManager {
         try? out.write(to: storeURL, options: [.atomic])
         return true
     }
-
     /// The vault-state rules, shared by the background task and the
     /// foreground model. Pure over the vault list + explorer reads:
     /// - ONE vault = ONE UTXO. A vault's fundingAmount is the value of
@@ -357,13 +395,26 @@ enum BackgroundVaultManager {
         }
 
         var out: [Vault] = []
+        // UTXOs already tracked by a LIVE vault (any vault in the list
+        // that is unspent and has a funding UTXO). A retired vault's
+        // incoming-funds total must count ONLY UTXOs no live vault
+        // tracks: siblings share the retired vault's address, and
+        // summing all UTXOs at that address double-counts the
+        // siblings' funds as "retired incoming" (2026-12-06 fix).
+        // Precomputed from the whole list before the loop, so the
+        // result does not depend on refresh order.
+        let liveClaimed: Set<String> = Set(vaults.compactMap { v -> String? in
+            guard !v.isSpent, let txid = v.fundingTxid, let vout = v.fundingVout else { return nil }
+            return "\(v.address)|\(txid)|\(vout)"
+        })
         for vault in vaults {
             var v = vault
             do {
                 let utxos = try await ExplorerAPI.utxos(address: v.address, network: v.network)
                 if v.isSpent {
-                    let confirmed = utxos.filter { $0.status?.confirmed == true }.reduce(0) { $0 + $1.value }
-                    let unconfirmed = utxos.filter { $0.status?.confirmed != true }.reduce(0) { $0 + $1.value }
+                    let incoming = utxos.filter { !liveClaimed.contains("\(v.address)|\($0.txid)|\($0.vout)") }
+                    let confirmed = incoming.filter { $0.status?.confirmed == true }.reduce(0) { $0 + $1.value }
+                    let unconfirmed = incoming.filter { $0.status?.confirmed != true }.reduce(0) { $0 + $1.value }
                     v.retiredIncomingAmount = (confirmed + unconfirmed) > 0 ? (confirmed + unconfirmed) : nil
                 } else if !utxos.isEmpty {
                     // The UTXO this record already tracks, if still there.
@@ -537,8 +588,13 @@ enum MultiVaultPlanner {
 
     static func plan(amount: Int64, vaults: [Vault]) -> [VaultAllocation]? {
         guard amount > 0 else { return nil }
+        // Only CONFIRMED vaults are spendable: an unconfirmed funding
+        // UTXO (a mempool spend's change, or an incoming payment not
+        // yet in a block) may be replaced or dropped, so the planner
+        // never builds a spend on it. Unconfirmed funds show as
+        // pending on Home, never as available to send or MAX.
         let funded = vaults
-            .filter { !$0.isSpent && ($0.fundingAmount ?? 0) > 0 }
+            .filter { !$0.isSpent && $0.fundingConfirmed && ($0.fundingAmount ?? 0) > 0 }
             .sorted { ($0.fundingAmount ?? 0) > ($1.fundingAmount ?? 0) }
         var remaining = amount
         var allocs: [VaultAllocation] = []
@@ -589,7 +645,7 @@ enum MultiVaultPlanner {
     /// in full (change 0). Used by the MAX button.
     static func maxSendable(vaults: [Vault]) -> (amount: Int64, vaultCount: Int) {
         let usable = vaults.filter {
-            !$0.isSpent && ($0.fundingAmount ?? 0) - PQSBC.fee >= dustLimit
+            !$0.isSpent && $0.fundingConfirmed && ($0.fundingAmount ?? 0) - PQSBC.fee >= dustLimit
         }
         let amount = usable.reduce(Int64(0)) { $0 + (($1.fundingAmount ?? 0) - PQSBC.fee) }
         return (amount, usable.count)
@@ -670,6 +726,11 @@ final class WalletModel: ObservableObject {
         store.vaults.filter { !$0.isSpent && ($0.fundingAmount ?? 0) > 0 }
     }
 
+    /// Funded AND confirmed vaults: the only ones a send may use.
+    var spendableVaults: [Vault] {
+        fundedVaults.filter { $0.fundingConfirmed }
+    }
+
     /// The largest amount any ONE vault can send (its balance minus the
     /// fee is the max sendable amount). The unified total across vaults
     /// is not spendable in one send — a PQSB spend has a single input.
@@ -682,24 +743,50 @@ final class WalletModel: ObservableObject {
     /// on the vault the user happened to pick first.
     func vaultCovering(amount: Int64) -> Vault? {
         let fee = PQSBC.fee
-        return fundedVaults
+        return spendableVaults
             .filter { ($0.fundingAmount ?? 0) >= amount + fee }
             .min(by: { ($0.fundingAmount ?? 0) < ($1.fundingAmount ?? 0) })
     }
 
-    /// Live check, right before solving: re-read the explorer and
-    /// confirm the vault's funding UTXO is still there and is exactly
-    /// the value the app cached. If the cached amount ever disagrees
-    /// with the chain (stale refresh, summed UTXOs, double-spend),
-    /// the send must not be built. Returns false on any doubt,
-    /// including an unreachable explorer.
-    func validateFundingUTXO(_ vault: Vault) async -> Bool {
+    /// What a funding check found. `.unreachable` (explorer down) and
+    /// `.changed` (funding UTXO gone or a different value) are
+    /// different failures with different messages: an outage must
+    /// never be reported as "its funding changed".
+    enum FundingCheck {
+        case ok
+        case changed
+        case unreachable
+    }
+
+    /// Live check, right before solving (and again right before
+    /// broadcast): re-read the explorer and confirm the vault's
+    /// funding UTXO is still there and is exactly the value the app
+    /// cached. If the cached amount ever disagrees with the chain
+    /// (stale refresh, summed UTXOs, double-spend), the send must not
+    /// be built. Returns `.unreachable` when the explorer cannot be
+    /// reached at all — the caller reports that as an outage, not as
+    /// changed funding, and does not broadcast on doubt.
+    func validateFundingUTXO(_ vault: Vault) async -> FundingCheck {
         guard let txid = vault.fundingTxid, let vout = vault.fundingVout,
-              let amount = vault.fundingAmount else { return false }
+              let amount = vault.fundingAmount else { return .changed }
         guard let utxos = try? await ExplorerAPI.utxos(address: vault.address, network: vault.network) else {
-            return false
+            return .unreachable
         }
-        return utxos.contains { $0.txid == txid && $0.vout == vout && $0.value == amount }
+        return utxos.contains { $0.txid == txid && $0.vout == vout && $0.value == amount } ? .ok : .changed
+    }
+
+    /// After a broadcast attempt failed on every route, check whether
+    /// the spend actually went out anyway: if the funding UTXO is now
+    /// spent, the spending txid is the broadcast transaction (nothing
+    /// else can spend this one-use vault). Returns that txid, or nil
+    /// when the UTXO is still unspent. The caller must treat a found
+    /// txid as a SUCCESS — never discard the change vault for it, and
+    /// never retry the send (a retry would conflict with the tx that
+    /// is already out).
+    func checkSpendBroadcast(fundingTxid: String, fundingVout: Int, network: PQSBNetwork) async -> String? {
+        guard let spent = try? await ExplorerAPI.outspend(txid: fundingTxid, vout: fundingVout, network: network),
+              spent.spent, let txid = spent.txid else { return nil }
+        return txid
     }
 
     /// Remove a vault that was created for a send that never broadcast
@@ -718,8 +805,32 @@ final class WalletModel: ObservableObject {
         FileManager.default.fileExists(atPath: storeURL.path)
     }
 
+    /// The known plaintext the store verifier encrypts. Never a secret.
+    static let verifierPlaintext = "pqsb-wallet-verifier-v1"
+
+    /// Check a store key against the store's verifier (creating it
+    /// first when the store has none and the key is already proven by
+    /// a vault trial-decrypt — or, for a store with no vaults at all,
+    /// by the fact that this unlock is creating it). Returns false
+    /// when the key is wrong.
+    private func verifyOrCreateVerifier(store: inout WalletStore, key: Data) -> Bool {
+        if let verifier = store.verifier {
+            return (try? WalletCrypto.decrypt(verifier, key: key)) == Data(Self.verifierPlaintext.utf8)
+        }
+        if let vault = store.vaults.first {
+            guard (try? WalletCrypto.decrypt(vault.encryptedSecret, key: key)) != nil else { return false }
+        }
+        // No verifier and (no vaults, or the vault check just passed):
+        // this key is the store's key — seal the verifier with it.
+        guard let sealed = try? WalletCrypto.encrypt(Data(Self.verifierPlaintext.utf8), key: key) else { return false }
+        store.verifier = sealed
+        return true
+    }
+
     /// Unlock with the password. On first run this creates the store.
-    /// Returns false if the password is wrong (trial-decrypt fails).
+    /// Returns false if the password is wrong. The password is ALWAYS
+    /// verified — via the store verifier when one exists — including
+    /// when the store has zero vaults.
     func unlock(password: String) -> Bool {
         guard password.count >= 8 else {
             lastError = "Password must be at least 8 characters."
@@ -737,16 +848,13 @@ final class WalletModel: ObservableObject {
                 lastError = "Could not derive the key. Try again."
                 return false
             }
-            // Verify the password by trial-decrypting the first vault, if any.
-            if let vault = store.vaults.first {
-                guard (try? WalletCrypto.decrypt(vault.encryptedSecret, key: key)) != nil else {
-                    lastError = "Wrong password."
-                    return false
-                }
+            guard verifyOrCreateVerifier(store: &store, key: key) else {
+                lastError = "Wrong password."
+                return false
             }
             sessionKey = key
             self.store = store
-            saveStore() // persists a salt for very old stores that lacked one
+            saveStore() // persists a salt / verifier for very old stores that lacked one
         } else {
             var fresh = WalletStore()
             fresh.salt = WalletCrypto.randomBytes(16)
@@ -754,6 +862,11 @@ final class WalletModel: ObservableObject {
                 lastError = "Could not derive the key. Try again."
                 return false
             }
+            guard let sealed = try? WalletCrypto.encrypt(Data(Self.verifierPlaintext.utf8), key: key) else {
+                lastError = "Could not create the wallet. Try again."
+                return false
+            }
+            fresh.verifier = sealed
             sessionKey = key
             store = fresh
             saveStore()
@@ -777,6 +890,8 @@ final class WalletModel: ObservableObject {
     }
 
     /// Try Face ID unlock. Returns true if the Keychain key opened the store.
+    /// The store verifier is checked here too, so a stale or wrong
+    /// Keychain key cannot open a wallet with zero vaults.
     func unlockWithFaceID() async -> Bool {
         let context = LAContext()
         context.localizedReason = "Unlock PQSB Wallet"
@@ -788,12 +903,11 @@ final class WalletModel: ObservableObject {
                   let key = Keychain.loadDerivedKey(context: context),
                   storeExists(),
                   let data = try? Data(contentsOf: storeURL),
-                  let decoded = try? JSONDecoder().decode(WalletStore.self, from: data) else { return false }
-            if let vault = decoded.vaults.first {
-                guard (try? WalletCrypto.decrypt(vault.encryptedSecret, key: key)) != nil else { return false }
-            }
+                  var decoded = try? JSONDecoder().decode(WalletStore.self, from: data) else { return false }
+            guard verifyOrCreateVerifier(store: &decoded, key: key) else { return false }
             sessionKey = key
             store = decoded
+            saveStore()
             isUnlocked = true
             lastError = nil
             return true
@@ -806,7 +920,7 @@ final class WalletModel: ObservableObject {
 
     func createVault() -> Vault? {
         guard isUnlocked, let key = sessionKey else { return nil }
-        guard let (address, secret) = PQSBC.newLock(network: store.network) else {
+        guard let (address, secret, limits) = PQSBC.newLock(network: store.network) else {
             lastError = "Vault generation failed. Try again."
             return nil
         }
@@ -815,7 +929,7 @@ final class WalletModel: ObservableObject {
             return nil
         }
         let vault = Vault(id: UUID(), address: address, network: store.network, createdAt: Date(),
-                          encryptedSecret: sealed, isSpent: false)
+                          encryptedSecret: sealed, isSpent: false, limits: limits)
         store.vaults.append(vault)
         saveStore()
         return vault
@@ -842,12 +956,14 @@ final class WalletModel: ObservableObject {
     func fetchPrice() async {
         guard let url = URL(string: "https://api.coingecko.com/api/v3/simple/price?ids=litecoin&vs_currencies=usd") else { return }
         var request = URLRequest(url: url)
+        request.timeoutInterval = 10
         request.setValue("PQSBWallet/0.1", forHTTPHeaderField: "User-Agent")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let ltc = json["litecoin"] as? [String: Any],
-              let usd = ltc["usd"] as? Double else { return }
+              let usd = ltc["usd"] as? Double,
+              usd.isFinite, usd > 0, usd < 1_000_000 else { return }
         ltcPriceUSD = usd
     }
 

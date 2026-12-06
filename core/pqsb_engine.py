@@ -118,6 +118,9 @@ class RealPqsbEngine:
         from qsb2 import model, solver as solver_mod
         from qsb2.tx import Tx, Input, script_of_address
         net = network or vault.get("network", "main")
+        if fee != DEFAULT_FEE_LITOSHI:
+            raise ValueError(
+                f"fee must be exactly {DEFAULT_FEE_LITOSHI} litoshis, got {fee}")
         if amount + fee + change_amount != input_amount:
             raise ValueError(
                 f"amount {amount} + fee {fee} + change {change_amount} "
@@ -129,8 +132,8 @@ class RealPqsbEngine:
         tx.inputs.append(Input(txid, vout))
         outputs = [(amount, script_of_address(destination, net))]
         if change_amount and change_address:
-            if change_amount < 330:
-                raise ValueError("change below 330 litoshis is dust; raise the amount")
+            if change_amount < 1000:
+                raise ValueError("change below 1,000 litoshis is dust; raise the amount")
             outputs.append((change_amount, script_of_address(change_address, net)))
         tx.outputs = outputs
 

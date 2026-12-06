@@ -1,29 +1,29 @@
 {
-  "started": "2026-12-05T18:46:52Z",
+  "started": "2026-12-05T20:50:17Z",
   "exact_send": {
-    "spend_txid": "16b34e03a428dd94a100210871115fec9b9959b8a3de12104580ed9ff62b4e3e",
+    "spend_txid": "9621ab7faa4e612ca30229815c0f10b9b2ef8f4e6c0152635a36f4ab8f2df09e",
     "vsize": 1060,
     "witness_items": 51,
-    "tries": 7469006848,
-    "seconds": 806.1499999999999,
-    "solve_wall_s": 811,
-    "block": "5be8cbb2817fb8fbe5dba96ab5ec33c663f7c34191c616c172b8bccb9ed93896",
+    "tries": 5044699136,
+    "seconds": 662.79,
+    "solve_wall_s": 676,
+    "block": "3c9830135d3d4874dc2bb90aea4caf62a0b9cc117cfadcfc4e26bf276c4cff03",
     "confirmations": 1,
     "vault_retired": true
   },
   "change_send": {
-    "spend_txid": "c47b5075a561be0e162d3a4ae882e8980ea51b35f1aeabc2b7fb66963f289b86",
+    "spend_txid": "5a9a500fc8e125bd14b72e2452d375e54f9f3e47d684e676dce00bf52809922d",
     "vsize": 1103,
-    "tries": 3293577216,
-    "seconds": 358.0,
-    "change_vault_id": "593fbcb0-f15c-4c6a-9e97-93f1ca0ad66f",
-    "solve_wall_s": 361,
-    "block": "e21643a6623502d368b519048c64c07ee7864e3edb57f03d0a5e3d4293f22a8b",
+    "tries": 1936719872,
+    "seconds": 255.10000000000002,
+    "change_vault_id": "5b3c5b98-3fe0-46fa-9658-f7fbca27a18a",
+    "solve_wall_s": 270,
+    "block": "395f20a962c7a55594513e1d0029dd3ee5f635a8577898325b72ce6ae0a20707",
     "change_onchain_verified": true,
-    "change_address": "rltc1qkqgaejvxhvex4h2r4gzvuwk0wdh49ycawngjmym2f67rgay5sn0qj562he"
+    "change_address": "rltc1q9rytexg92ecv5shyu866j0973hlwd5v4dhrg4k2hn68g2zn2mqfs45rdqh"
   },
   "cancel": {
-    "job_id": "f93903e2-2d0d-4129-b56c-e05922a25b40",
+    "job_id": "55abc52e-2a99-4bd5-a283-0ec8350bea00",
     "status": "cancelled",
     "vault_still_unspent": true
   },

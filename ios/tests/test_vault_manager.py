@@ -42,13 +42,22 @@ def check(name, cond, detail=""):
 # Mirrors BackgroundVaultManager.refreshVaults in WalletCore.swift.
 # utxos: list of {"value": int, "confirmed": bool}
 # outspend: {"spent": bool, "txid": str|None} for the known funding UTXO
-def refresh_vault(vault, utxos, outspend=None):
+def refresh_vault(vault, utxos, outspend=None, live_claimed=()):
+    """live_claimed: (txid, vout) pairs already tracked by a LIVE
+    vault. A retired vault's incoming total counts ONLY UTXOs no live
+    vault tracks — siblings share the retired vault's address, and
+    summing every UTXO at that address double-counts the siblings'
+    funds as retired incoming (2026-12-06 fix)."""
     v = dict(vault)
+    if v.get("isSpent"):
+        incoming = [u for u in utxos if (u["txid"], u["vout"]) not in live_claimed]
+        confirmed = sum(u["value"] for u in incoming if u["confirmed"])
+        unconfirmed = sum(u["value"] for u in incoming if not u["confirmed"])
+        v["retiredIncomingAmount"] = (confirmed + unconfirmed) or None
+        return v
     confirmed = sum(u["value"] for u in utxos if u["confirmed"])
     unconfirmed = sum(u["value"] for u in utxos if not u["confirmed"])
-    if v.get("isSpent"):
-        v["retiredIncomingAmount"] = (confirmed + unconfirmed) or None
-    elif utxos:
+    if utxos:
         # One vault = ONE UTXO (Dec 5 fix): the tracked UTXO if still
         # there, otherwise the largest. Extra UTXOs become sibling
         # records in Swift; the mirror records them in "extraUtxos".
@@ -144,6 +153,25 @@ check("late funds to a retired vault are flagged", retired["retiredIncomingAmoun
 check("late funds are not in the balance",
       unified_balance([retired]) == (0, 0))
 
+# 3b. Retired-incoming must NOT double-count a live sibling's UTXO:
+# the retired vault and its live sibling share one address. The
+# address holds the sibling's 83,467 (tracked by the live vault) plus
+# a genuinely late 20,000. Only the 20,000 is retired incoming.
+retired2 = refresh_vault(
+    {"id": "r2", "isSpent": True},
+    [{"txid": "06b72103", "vout": 1, "value": 83467, "confirmed": False},
+     {"txid": "late2", "vout": 0, "value": 20000, "confirmed": True}],
+    live_claimed={("06b72103", 1)})
+check("retired incoming excludes a live sibling's UTXO",
+      retired2["retiredIncomingAmount"] == 20000,
+      f"got {retired2['retiredIncomingAmount']}")
+retired3 = refresh_vault(
+    {"id": "r3", "isSpent": True},
+    [{"txid": "06b72103", "vout": 1, "value": 83467, "confirmed": False}],
+    live_claimed={("06b72103", 1)})
+check("retired incoming is nil when the only UTXO belongs to a sibling",
+      retired3["retiredIncomingAmount"] is None)
+
 # 4. Fresh receive: funded current vault -> new vault needed; unfunded -> keep.
 check("funded receive vault is not offered again",
       fresh_receive(vaults, "a") is False)
@@ -215,6 +243,42 @@ check("change vaults are marked and start unconfirmed",
       "isChange = true" in content and "fundingConfirmed = false" in content)
 check("retired-incoming warning is shown in Balance",
       "retiredVaultsWithIncoming" in content)
+check("retired incoming excludes UTXOs tracked by live siblings",
+      "liveClaimed" in wallet_core
+      and "retiredIncomingAmount" in wallet_core)
+check("per-vault limits are stored (nil = legacy all-59)",
+      "var limits: [Int]?" in models
+      and "effectiveLimits" in models
+      and "limitsReal" in wallet_core
+      and "limitsLegacy" in wallet_core)
+check("new locks use the *_limits C API with real limits",
+      "pqsb_wallet_new_lock_limits" in wallet_core
+      and "pqsb_wallet_build_job_limits" in wallet_core
+      and "pqsb_wallet_sign_spend_limits" in wallet_core)
+check("unlock always verifies the password (verifier sentinel)",
+      "verifier" in models and "verifierPlaintext" in wallet_core
+      and "verifyOrCreateVerifier" in wallet_core)
+check("Face ID unlock verifies the store key too",
+      "verifyOrCreateVerifier" in wallet_core
+      and wallet_core.count("verifyOrCreateVerifier") >= 3)
+check("solver validates the job before running (no exit() crash)",
+      "pqsb_job_validate" in src("PQSBWallet/SolveEngine.swift"))
+check("solve advances through sequence numbers",
+      "solveAndSignSequences" in src("PQSBWallet/SolveEngine.swift")
+      and "maxSequences" in src("PQSBWallet/SolveEngine.swift"))
+check("solve progress persists for resume after kill",
+      "pqsb-solve-resume-" in src("PQSBWallet/SolveEngine.swift"))
+check("funding is re-validated right before broadcast",
+      "Post-solve re-validation" in content)
+check("broadcast failure checks the chain before reporting failure",
+      "checkSpendBroadcast" in wallet_core
+      and "checkSpendBroadcast" in content)
+check("funding check distinguishes outage from changed funding",
+      "enum FundingCheck" in wallet_core
+      and ".unreachable" in content)
+check("price fetch has a timeout and a sane range",
+      "timeoutInterval = 10" in wallet_core
+      and "usd < 1_000_000" in wallet_core)
 check("no 'quantum-proof' / 'uncrackable' wording in the new code",
       "quantum-proof" not in wallet_core.lower().replace("not quantum-proof", "")
       and "uncrackable" not in wallet_core.lower().replace("not uncrackable", ""))

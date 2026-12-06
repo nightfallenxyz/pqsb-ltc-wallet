@@ -70,6 +70,7 @@ DUST = 1_000
 def plan(amount, vaults):
     funded = sorted(
         (v for v in vaults if not v.get("isSpent")
+         and v.get("fundingConfirmed") is True
          and (v.get("fundingAmount") or 0) > 0),
         key=lambda v: v["fundingAmount"], reverse=True)
     remaining = amount
@@ -133,7 +134,8 @@ def max_sendable(vaults):
     pay at least 1,000 litoshis after the fee, change 0 each.
     Returns (amount, vault_count)."""
     usable = [(v.get("fundingAmount") or 0) - FEE for v in vaults
-              if not v.get("isSpent") and (v.get("fundingAmount") or 0) - FEE >= DUST]
+              if not v.get("isSpent") and v.get("fundingConfirmed") is True
+              and (v.get("fundingAmount") or 0) - FEE >= DUST]
     return (sum(usable), len(usable))
 
 
@@ -146,8 +148,8 @@ def total_fee(allocs):
 # Old behaviour: refused (no single vault covers it) — and before that,
 # built as an invalid 6,080,000-output tx against a 5,010,000 input.
 dec5 = [
-    {"id": "a", "address": "A", "isSpent": False, "fundingAmount": 5_010_000},
-    {"id": "b", "address": "B", "isSpent": False, "fundingAmount": 1_072_000},
+    {"id": "a", "address": "A", "isSpent": False, "fundingConfirmed": True, "fundingAmount": 5_010_000},
+    {"id": "b", "address": "B", "isSpent": False, "fundingConfirmed": True, "fundingAmount": 1_072_000},
 ]
 allocs = plan(6_000_000, dec5)
 check("Dec 5 send (6,000,000) now succeeds as a multi-vault send",
@@ -170,12 +172,12 @@ if allocs:
 
 # The old invalid tx must never be built: outputs 6,080,000 against
 # input 5,010,000 is not a plan the planner can return.
-bad = plan(6_000_000, [{"id": "a", "isSpent": False, "fundingAmount": 5_010_000}])
+bad = plan(6_000_000, [{"id": "a", "isSpent": False, "fundingConfirmed": True, "fundingAmount": 5_010_000}])
 check("single 5,010,000 vault alone cannot send 6,000,000",
       bad is None)
 
 # ------------------------------------------------------- 2. single vault
-single = [{"id": "a", "isSpent": False, "fundingAmount": 5_010_000}]
+single = [{"id": "a", "isSpent": False, "fundingConfirmed": True, "fundingAmount": 5_010_000}]
 allocs = plan(3_000_000, single)
 check("amount under one vault still uses one vault",
       allocs is not None and len(allocs) == 1 and allocs[0]["dest"] == 3_000_000
@@ -199,7 +201,7 @@ check("MAX for one vault is funding - one fee",
 amount, n = max_sendable([])
 check("MAX with no vaults is 0 from 0 vaults", (amount, n) == (0, 0))
 # A vault too small to pay anything after the fee is not counted.
-tiny = [{"id": "t", "isSpent": False, "fundingAmount": 2_500}]
+tiny = [{"id": "t", "isSpent": False, "fundingConfirmed": True, "fundingAmount": 2_500}]
 amount, n = max_sendable(tiny)
 check("MAX ignores a vault whose capacity after the fee is dust",
       (amount, n) == (0, 0), f"got {amount}, {n}")
@@ -211,17 +213,17 @@ allocs = plan(6_100_000, dec5)
 check("amount above the total is refused", allocs is None)
 # Dust change on the last vault: funding 100,000, amount 97,001 leaves
 # 999 of change and no later vault to absorb it.
-allocs = plan(97_001, [{"id": "w", "isSpent": False, "fundingAmount": 100_000}])
+allocs = plan(97_001, [{"id": "w", "isSpent": False, "fundingConfirmed": True, "fundingAmount": 100_000}])
 check("dust change on the last vault refuses the plan", allocs is None)
-allocs = plan(97_000, [{"id": "w", "isSpent": False, "fundingAmount": 100_000}])
+allocs = plan(97_000, [{"id": "w", "isSpent": False, "fundingConfirmed": True, "fundingAmount": 100_000}])
 check("change of exactly 1,000 is allowed",
       allocs is not None and allocs[0]["change"] == 1_000, f"got {allocs}")
 # Dust change absorbed by a later vault: vault A paying 97,500 would
 # leave 500 of change (dust). Shrink A's portion by 1,000 (change
 # 1,500) and let vault B pay the extra 1,000.
 two = [
-    {"id": "a", "isSpent": False, "fundingAmount": 100_000},
-    {"id": "b", "isSpent": False, "fundingAmount": 50_000},
+    {"id": "a", "isSpent": False, "fundingConfirmed": True, "fundingAmount": 100_000},
+    {"id": "b", "isSpent": False, "fundingConfirmed": True, "fundingAmount": 50_000},
 ]
 allocs = plan(97_500, two)
 check("dust change is fixed by shifting 1,000 to a later vault",
@@ -234,17 +236,37 @@ check("dust change is fixed by shifting 1,000 to a later vault",
 # vaults 100,000 and 2,500: amount 99,500 -> first vault pays 98,000,
 # remainder 1,500 -> second vault capacity 500, insufficient -> refuse.
 allocs = plan(99_500, [
-    {"id": "a", "isSpent": False, "fundingAmount": 100_000},
-    {"id": "b", "isSpent": False, "fundingAmount": 2_500},
+    {"id": "a", "isSpent": False, "fundingConfirmed": True, "fundingAmount": 100_000},
+    {"id": "b", "isSpent": False, "fundingConfirmed": True, "fundingAmount": 2_500},
 ])
 check("a tail portion a vault cannot cover refuses the plan",
       allocs is None, f"got {allocs}")
 
+# ------------------------------------------- 5b. confirmed-only spends
+# An unconfirmed vault (mempool change, incoming payment not yet in a
+# block) is never spendable: the planner and MAX ignore it entirely.
+unconf = [
+    {"id": "u", "fundingConfirmed": False, "isSpent": False, "fundingAmount": 9_000_000},
+    {"id": "c", "fundingConfirmed": True, "isSpent": False, "fundingAmount": 100_000},
+]
+allocs = plan(50_000, unconf)
+check("planner ignores an unconfirmed vault even when it is the largest",
+      allocs is not None and len(allocs) == 1 and allocs[0]["id"] == "c",
+      f"got {allocs}")
+check("planner refuses an amount only an unconfirmed vault could cover",
+      plan(200_000, unconf) is None)
+amount, n = max_sendable(unconf)
+check("MAX ignores unconfirmed vaults",
+      (amount, n) == (98_000, 1), f"got {amount}, {n}")
+check("MAX is 0 when every vault is unconfirmed",
+      max_sendable([{"id": "u", "fundingConfirmed": False, "isSpent": False,
+                     "fundingAmount": 9_000_000}]) == (0, 0))
+
 # ------------------------------------------- 5. largest-first ordering
 three = [
-    {"id": "small", "isSpent": False, "fundingAmount": 1_000_000},
-    {"id": "big", "isSpent": False, "fundingAmount": 5_000_000},
-    {"id": "mid", "isSpent": False, "fundingAmount": 3_000_000},
+    {"id": "small", "isSpent": False, "fundingConfirmed": True, "fundingAmount": 1_000_000},
+    {"id": "big", "isSpent": False, "fundingConfirmed": True, "fundingAmount": 5_000_000},
+    {"id": "mid", "isSpent": False, "fundingConfirmed": True, "fundingAmount": 3_000_000},
 ]
 allocs = plan(4_000_000, three)
 check("planner uses the largest vault first",
@@ -257,9 +279,9 @@ check("planner adds the next-largest vault only when needed",
 allocs = plan(2_000_000, three)
 check("spent vaults are never used",
       plan(2_000_000, three + [{"id": "spent", "isSpent": True,
-                                 "fundingAmount": 9_000_000}]) is not None
+                                 "fundingConfirmed": True, "fundingAmount": 9_000_000}]) is not None
       and plan(2_000_000, three + [{"id": "spent", "isSpent": True,
-                                     "fundingAmount": 9_000_000}])[0]["id"] == "big")
+                                     "fundingConfirmed": True, "fundingAmount": 9_000_000}])[0]["id"] == "big")
 
 # ------------------------------------------- 6. failure semantics (model)
 # A multi-vault send is a sequence of independent transactions. If
@@ -315,8 +337,15 @@ check("Home has Send and Receive actions",
       "Send" in content and "Receive" in content)
 check("history shows transactions with explorer links",
       "explorerTxURL" in content)
-check("solve-time note reflects the observed ~10s iPhone solve",
-      "10 s" in solve and "10 seconds" in content)
+check("planner spends confirmed vaults only",
+      "fundingConfirmed" in wallet_core
+      and "fundingConfirmed &&" in wallet_core)
+check("solve-time note is honest about real level 80 (minutes, not ~10s)",
+      "3.7 billion" in solve and "10 s" in solve
+      and "221 tries" in solve and "minutes" in content)
+check("Send shows confirmed-only availability",
+      "Available to send (confirmed)" in content
+      and "still confirming" in content)
 check("no 'quantum-proof' / 'uncrackable' / 'ECDSA-free' wording",
       "quantum-proof" not in content.lower().replace("not quantum-proof", "")
       and "uncrackable" not in content.lower().replace("not uncrackable", "")

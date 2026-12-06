@@ -388,21 +388,28 @@ separate, Apple-controlled step.
 
 ## What was verified here (and what was not)
 
-Verified on the Linux host (see `../TEST_RESULTS.md` for the full log):
+Verified on the Linux host (see `SECURITY_FIX_TEST_RESULTS.md` for the
+full log of the 2026-12-06 re-test; `TEST_RESULTS.md` holds the earlier
+runs):
 - **C lock core** (`PQSBCore/tests/test_lock.c`) against a deterministic
-  level-80 test lock from the Python port (`/tmp/pqsb_vector.json`):
+  level-80 test lock from the Python port (`PQSBCore/tests/pqsb_vector.json`,
+  committed in the repo):
   script bytes, P2WSH address, `script_of_address` round-trip, `try_tx`
   finds the known solution (9/9 pairs), witness bytes match Python
   exactly (51/51), C model accepts the witness, relay rules hold,
   unsigned txid and spend wtxid match Python, job bytes and job SHA-256
-  match Python. **All pass.**
+  match Python, plus `script_of_address` negatives (bech32 vs bech32m,
+  program lengths, short inputs). **All pass.**
 - **Solver wrapper** (`PQSBCore/tests/test_solver.cpp`): the vendored CPU
-  solver run in-process on a C-built job finds `HIT b=500000124` (the
-  known solution locktime); chunked `--limit`/`--from` resume works in
+  solver run in-process on a C-built job finds `HIT b=500000166` (the
+  first HIT of the fee-2000 job; the wallet test shows the first HIT can
+  be a bad one and is skipped); chunked `--limit`/`--from` resume works in
   the same process. **All pass.**
-- **Wallet API** (`PQSBCore/tests/test_wallet.c`): fresh lock generation,
-  address round-trip from the secret blob, job build + validate, solve,
-  model-checked sign, spend wtxid matches Python exactly; a wrong
+- **Wallet API** (`PQSBCore/tests/test_wallet.c`): fresh lock generation
+  under the real level-80 limits, address round-trip from the secret blob,
+  legacy-vs-real address separation, job build + validate, fee gate
+  (a 5,000-litoshi template is refused), solver loop with bad-HIT
+  skipping, model-checked sign, spend wtxid matches Python exactly; a wrong
   locktime refuses to sign. **All pass.**
 - Two real bugs found and fixed by this verification: a garbled `(N+1)/2`
   constant and a RIPEMD-160 table missing its last entry (`R2[79]`
