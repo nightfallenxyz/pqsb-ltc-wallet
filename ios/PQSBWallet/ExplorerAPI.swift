@@ -205,21 +205,41 @@ enum ExplorerAPI {
         func readBytes(_ n: Int) -> Data? {
             guard offset + n <= raw.count else { return nil }
             defer { offset += n }
-            return raw[offset..<(offset + n)]
+            // A Range subscript on Data returns a SLICE whose startIndex
+            // is `offset`, not 0 — subscripting such a slice at 0 traps
+            // ("Index out of bounds") even though the slice is non-empty.
+            // Return a fresh zero-based copy so no caller can ever
+            // subscript it at a wrong index. This was the Dec 6
+            // solve-completion crash (EXC_BREAKPOINT in
+            // Data._Representation.subscript.getter): readVarInt
+            // subscripted a 2-byte slice at index 0, and the slice
+            // started at byte 2006 of a real PQSB spend (the 1,985-byte
+            // witness script's 0xfd length varint).
+            return Data(raw[offset..<(offset + n)])
         }
         func readVarInt() -> UInt64? {
             guard let first = readByte() else { return nil }
+            // Read the multi-byte forms one byte at a time through
+            // readByte() — never subscript a Data slice. The old code
+            // subscripted the slice returned by readBytes at 0, 1, 2…
+            // and trapped on the first 0xfd/0xfe/0xff varint past the
+            // start of the transaction (in a PQSB spend that is the
+            // witness script length), killing the send after the solve
+            // with no broadcast.
             switch first {
             case 0xfd:
-                guard let b = readBytes(2) else { return nil }
-                return UInt64(b[0]) | (UInt64(b[1]) << 8)
+                guard let lo = readByte(), let hi = readByte() else { return nil }
+                return UInt64(lo) | (UInt64(hi) << 8)
             case 0xfe:
-                guard let b = readBytes(4) else { return nil }
-                return UInt64(b[0]) | (UInt64(b[1]) << 8) | (UInt64(b[2]) << 16) | (UInt64(b[3]) << 24)
+                guard let b0 = readByte(), let b1 = readByte(),
+                      let b2 = readByte(), let b3 = readByte() else { return nil }
+                return UInt64(b0) | (UInt64(b1) << 8) | (UInt64(b2) << 16) | (UInt64(b3) << 24)
             case 0xff:
-                guard let b = readBytes(8) else { return nil }
                 var v: UInt64 = 0
-                for i in 0..<8 { v |= UInt64(b[i]) << (8 * i) }
+                for i in 0..<8 {
+                    guard let b = readByte() else { return nil }
+                    v |= UInt64(b) << (8 * i)
+                }
                 return v
             default:
                 return UInt64(first)
