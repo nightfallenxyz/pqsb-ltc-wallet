@@ -77,12 +77,22 @@ enum Keychain {
         return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
     }
 
+    /// Load the derived key using a context that ALREADY passed a
+    /// biometric evaluation (see unlockWithFaceID). The Keychain item
+    /// is protected by a biometry access control, so without
+    /// `kSecUseAuthenticationUISkip` this read would show a SECOND
+    /// Face ID sheet on top of the one evaluatePolicy just showed —
+    /// one tap, two prompts, and after a failure the user tapping
+    /// again got the pair again: the "Face ID spams" bug Ash hit.
+    /// The caller does the single biometric check; this read must
+    /// never prompt on its own.
     static func loadDerivedKey(context: LAContext) -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: account,
             kSecReturnData as String: true,
             kSecUseAuthenticationContext as String: context,
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUISkip,
         ]
         var item: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess else { return nil }
@@ -679,34 +689,45 @@ final class WalletModel: ObservableObject {
 
     var network: PQSBNetwork { store.network }
 
-    /// ONE unified balance: every unspent vault, added together.
+    /// Vaults on the currently selected network only. Vaults from the
+    /// other network still exist in the store (they are real funds),
+    /// but they are never counted in this network's balance, never
+    /// offered as receive addresses, and never spent on this network.
+    /// Switching networks without this scoping was half of the
+    /// "can't switch off testnet" bug: the balance and the receive
+    /// address both kept showing testnet vaults after the toggle.
+    var networkVaults: [Vault] {
+        store.vaults.filter { $0.network == store.network }
+    }
+
+    /// ONE unified balance: every unspent vault on this network, added together.
     var totalBalance: Int64 {
-        store.vaults.filter { !$0.isSpent }.reduce(0) { $0 + $1.balanceLitoshis }
+        networkVaults.filter { !$0.isSpent }.reduce(0) { $0 + $1.balanceLitoshis }
     }
 
     /// Confirmed part of the unified balance (in a block).
     var confirmedBalance: Int64 {
-        store.vaults.reduce(0) { $0 + $1.confirmedBalance }
+        networkVaults.reduce(0) { $0 + $1.confirmedBalance }
     }
 
     /// Mempool part of the unified balance — shown separately, never
     /// counted as confirmed. A spend still in the mempool leaves its
     /// change here until a block includes it.
     var unconfirmedBalance: Int64 {
-        store.vaults.reduce(0) { $0 + $1.unconfirmedBalance }
+        networkVaults.reduce(0) { $0 + $1.unconfirmedBalance }
     }
 
     /// Vaults that were spent/retired and then received funds anyway.
     /// Surfaced as a warning in the Balance tab — never hidden.
     var retiredVaultsWithIncoming: [Vault] {
-        store.vaults.filter { $0.isSpent && ($0.retiredIncomingAmount ?? 0) > 0 }
+        networkVaults.filter { $0.isSpent && ($0.retiredIncomingAmount ?? 0) > 0 }
     }
 
     /// The vault currently offered on the Receive tab, if it is still
-    /// unfunded and unspent.
+    /// unfunded, unspent, and on the selected network.
     var currentReceiveVault: Vault? {
         guard let id = store.currentReceiveVaultID else { return nil }
-        return store.vaults.first { $0.id == id && !$0.isSpent && ($0.fundingAmount ?? 0) == 0 }
+        return store.vaults.first { $0.id == id && $0.network == store.network && !$0.isSpent && ($0.fundingAmount ?? 0) == 0 }
     }
 
     /// Make sure the Receive tab always offers a fresh, unfunded vault.
@@ -722,8 +743,26 @@ final class WalletModel: ObservableObject {
         }
     }
 
+    /// Make a NEW receive address, unconditionally: generate a fresh
+    /// vault and offer it, replacing the current one. This is what
+    /// the Receive tab's "New address" button must do. The old
+    /// `ensureFreshReceiveVault()` returns early when an unfunded
+    /// vault already exists — which is always, right after one is
+    /// generated — so wiring the button to it made the button do
+    /// nothing at all. The replaced vault stays in the store and
+    /// stays valid until spent; it is just no longer offered.
+    func makeNewReceiveVault() {
+        guard isUnlocked else { return }
+        if let vault = createVault() {
+            store.currentReceiveVaultID = vault.id
+            saveStore()
+        }
+        // createVault sets lastError on failure, so a failed
+        // generation is surfaced instead of silently doing nothing.
+    }
+
     var fundedVaults: [Vault] {
-        store.vaults.filter { !$0.isSpent && ($0.fundingAmount ?? 0) > 0 }
+        networkVaults.filter { !$0.isSpent && ($0.fundingAmount ?? 0) > 0 }
     }
 
     /// Funded AND confirmed vaults: the only ones a send may use.
@@ -889,12 +928,28 @@ final class WalletModel: ObservableObject {
         return Keychain.saveDerivedKey(key)
     }
 
+    /// True while a Face ID attempt is in flight. One attempt at a
+    /// time, ever: without this guard a double-tap (or a re-render
+    /// while a sheet is up) started two biometric prompts at once.
+    /// A failure ends the attempt — there is no auto-retry, no loop,
+    /// and the password field stays usable. The user taps
+    /// "Unlock with Face ID" again only if they choose to.
+    @Published var faceIDInFlight = false
+
     /// Try Face ID unlock. Returns true if the Keychain key opened the store.
     /// The store verifier is checked here too, so a stale or wrong
     /// Keychain key cannot open a wallet with zero vaults.
+    /// Exactly ONE biometric prompt per call: evaluatePolicy does the
+    /// check, and loadDerivedKey reads with the UI skipped (see
+    /// Keychain.loadDerivedKey). A failure or a cancel returns false
+    /// and leaves the password path untouched.
     func unlockWithFaceID() async -> Bool {
+        guard !faceIDInFlight else { return false }
+        faceIDInFlight = true
+        defer { faceIDInFlight = false }
         let context = LAContext()
         context.localizedReason = "Unlock PQSB Wallet"
+        context.localizedCancelTitle = "Use Password"
         var error: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) else { return false }
         do {
@@ -945,9 +1000,26 @@ final class WalletModel: ObservableObject {
         try? data.write(to: storeURL, options: [.atomic])
     }
 
+    /// Switch networks. The old implementation only stored the new
+    /// network and saved — the current receive vault (a testnet
+    /// address) stayed offered, the balances kept summing testnet
+    /// vaults, and nothing re-checked the chain, so the app looked
+    /// exactly the same after the toggle: the "can't switch off
+    /// testnet" bug. Switching now drops the offered receive address
+    /// (a fresh one is generated on the new network), refreshes
+    /// balances against the new network's explorer, and offers a
+    /// fresh receive vault. Vaults from the old network stay in the
+    /// store, untouched, and are still listed under Settings >
+    /// Advanced > Vaults.
     func setNetwork(_ network: PQSBNetwork) {
+        guard network != store.network else { return }
         store.network = network
+        store.currentReceiveVaultID = nil
         saveStore()
+        Task {
+            await refreshBalances()
+            ensureFreshReceiveVault()
+        }
     }
 
     /// Fetch the LTC/USD price (CoinGecko, public, no key). Best

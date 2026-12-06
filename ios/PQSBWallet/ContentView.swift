@@ -86,13 +86,25 @@ struct LockView: View {
                             .controlSize(.large)
                             .disabled(password.isEmpty || busy)
                             if Keychain.hasDerivedKey() {
-                                Button("Unlock with Face ID") {
+                                // One tap, one prompt: the button is
+                                // disabled while an attempt is in flight,
+                                // and a failed attempt never re-prompts
+                                // on its own — the password field below
+                                // is always there as the fallback.
+                                Button {
                                     Task {
                                         if await model.unlockWithFaceID() { password = "" }
                                         else { model.lastError = "Face ID unlock failed. Use your password." }
                                     }
+                                } label: {
+                                    if model.faceIDInFlight {
+                                        ProgressView()
+                                    } else {
+                                        Text("Unlock with Face ID")
+                                    }
                                 }
                                 .buttonStyle(.bordered)
+                                .disabled(model.faceIDInFlight)
                             }
                         } else {
                             Text("Create your wallet. Choose a password — it encrypts everything on this phone.")
@@ -192,7 +204,7 @@ struct HomeView: View {
         var rows: [ActivityRow] = model.store.history.map {
             ActivityRow(date: $0.date, title: "Sent", amount: -$0.amountLitoshis, txid: $0.txid, isSend: true)
         }
-        for vault in model.store.vaults where vault.fundingTxid != nil && (vault.fundingAmount ?? 0) > 0 && !vault.isSpent {
+        for vault in model.networkVaults where vault.fundingTxid != nil && (vault.fundingAmount ?? 0) > 0 && !vault.isSpent {
             rows.append(ActivityRow(date: nil, title: "Received", amount: vault.fundingAmount ?? 0,
                                     txid: vault.fundingTxid!, isSend: false))
         }
@@ -381,7 +393,7 @@ struct ReceiveView: View {
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .tint(litecoinBlue)
-                                Button("New address") { model.ensureFreshReceiveVault() }
+                                Button("New address") { model.makeNewReceiveVault() }
                                     .buttonStyle(.bordered)
                             }
                         }
@@ -444,11 +456,11 @@ struct SendView: View {
 
     private var previewPlan: [VaultAllocation]? {
         guard let amount = enteredAmount, amount > 0 else { return nil }
-        return MultiVaultPlanner.plan(amount: amount, vaults: model.store.vaults)
+        return MultiVaultPlanner.plan(amount: amount, vaults: model.networkVaults)
     }
 
     private var maxSend: (amount: Int64, vaultCount: Int) {
-        MultiVaultPlanner.maxSendable(vaults: model.store.vaults)
+        MultiVaultPlanner.maxSendable(vaults: model.networkVaults)
     }
 
     var body: some View {
@@ -711,7 +723,7 @@ struct SendView: View {
             model.lastError = "Check the destination address and amount."
             return
         }
-        guard let plan = MultiVaultPlanner.plan(amount: amount, vaults: model.store.vaults) else {
+        guard let plan = MultiVaultPlanner.plan(amount: amount, vaults: model.networkVaults) else {
             let max = maxSend
             model.lastError = "This amount can't be sent. Max send is \(LTC.format(max.amount)) across \(max.vaultCount) vault\(max.vaultCount == 1 ? "" : "s") — adjust the amount, or tap MAX."
             return
@@ -954,7 +966,7 @@ struct HistoryView: View {
                     }
                 }
                 Section("Receives") {
-                    let received = model.store.vaults.filter { $0.fundingTxid != nil && ($0.fundingAmount ?? 0) > 0 }
+                    let received = model.networkVaults.filter { $0.fundingTxid != nil && ($0.fundingAmount ?? 0) > 0 }
                     if received.isEmpty {
                         Text("No receives yet.")
                             .foregroundColor(.secondary)
@@ -1059,17 +1071,17 @@ struct VaultsView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(shortAddress(vault.address))
                             .font(.system(.callout, design: .monospaced))
-                        Text("\(LTC.format(vault.balanceLitoshis)) • \(vault.statusLabel)")
+                        Text("\(LTC.format(vault.balanceLitoshis)) • \(vault.network.displayName) • \(vault.statusLabel)")
                             .font(.callout)
                             .foregroundColor(.secondary)
                         if let fundingTxid = vault.fundingTxid {
                             Link("Funding \(shortTxid(fundingTxid))",
-                                 destination: ExplorerAPI.explorerTxURL(txid: fundingTxid, network: model.network))
+                                 destination: ExplorerAPI.explorerTxURL(txid: fundingTxid, network: vault.network))
                                 .font(.caption)
                         }
                         if let spendTxid = vault.spendTxid {
                             Link("Spend \(shortTxid(spendTxid))",
-                                 destination: ExplorerAPI.explorerTxURL(txid: spendTxid, network: model.network))
+                                 destination: ExplorerAPI.explorerTxURL(txid: spendTxid, network: vault.network))
                                 .font(.caption)
                         }
                         if let checked = vault.lastCheckedAt {
