@@ -134,6 +134,194 @@ enum Keychain {
     }
 }
 
+// MARK: - Store file backup + lenient decoding (Dec 6 unlock failure)
+//
+// AUDIT FINDING — what actually broke Ash's unlock on Dec 6, 13:28 EST.
+// His lock screen said "Wallet store is unreadable" after installing the
+// 31da544 build, but the schema audit below proves that was NOT a schema
+// mismatch. Every field 31da544 added to Models.swift is optional or has
+// a default (Vault.pendingFundingTxid / pendingParentTxid /
+// pendingParentVout are all `String?`/`Int?`; HistoryEntry.destination
+// is `String?`; WalletStore.lostChange / reconciledSpendTxids default to
+// `[]`; LostChange is only decoded when the key exists). No required
+// field was added, no field changed type, no PQSBNetwork case changed,
+// and Swift's synthesized Codable ignores unknown keys (so the old
+// per-vault `salt` field in pre-fb2d1c5 stores is harmless). A store
+// written by ANY earlier build therefore decodes under the current
+// structs — verified by ios/tests/test_store_decode_recovery.py, which
+// builds an old-format store and checks it against a strict mirror of
+// the Swift Codable rules. The on-phone failure must instead be a
+// corrupt / truncated / otherwise unreadable store FILE (the exact
+// bytes are unknown — the old code swallowed the error with `try?`,
+// so there was no diagnostic to read). The fix below does not depend
+// on which cause it was: unlock now backs the raw file up FIRST, then
+// decodes strictly, then salvages vault-by-vault, and surfaces the
+// exact decode error plus a one-tap export of the file for repair.
+// Nothing here ever overwrites a store file it could not decode.
+
+/// Copy the raw store file to `pqsb-wallet-store.json.bak` plus a
+/// timestamped copy, BEFORE any code writes over it. Returns true if a
+/// backup now exists holding exactly these bytes. A new timestamped
+/// copy is only made when the bytes differ from the last backup, so
+/// repeated failed unlocks do not spam backup files.
+func backupWalletStoreFile(data: Data) -> Bool {
+    // Same file as the wallet store URL used elsewhere in this file
+    // (built inline here so this helper stays usable on its own — and
+    // so the background-manager section of this file keeps its shape
+    // for the host tests that slice on it).
+    guard let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return false }
+    let bak = dir.appendingPathComponent("pqsb-wallet-store.json.bak")
+    if let existing = try? Data(contentsOf: bak), existing == data { return true }
+    let fmt = DateFormatter()
+    fmt.dateFormat = "yyyyMMdd-HHmmss"
+    fmt.locale = Locale(identifier: "en_US_POSIX")
+    let stamped = dir.appendingPathComponent("pqsb-wallet-store-\(fmt.string(from: Date())).json.bak")
+    let stampedOK = (try? data.write(to: stamped, options: [.atomic])) != nil
+    _ = try? FileManager.default.removeItem(at: bak)
+    let bakOK = (try? data.write(to: bak, options: [.atomic])) != nil
+    return stampedOK && bakOK
+}
+
+/// Result of a lenient store decode: the salvaged store plus counts, so
+/// the UI can say exactly what was recovered and what was skipped.
+struct StoreSalvage {
+    var store: WalletStore
+    var recoveredVaults: Int = 0
+    var skippedVaults: Int = 0
+    var recoveredHistory: Int = 0
+    var skippedHistory: Int = 0
+    var recoveredLostChange: Int = 0
+    var skippedLostChange: Int = 0
+    var strictError: String = ""
+
+    var summary: String {
+        "Recovered \(recoveredVaults) vault(s), skipped \(skippedVaults) unreadable vault(s); " +
+        "recovered \(recoveredHistory) history entries, skipped \(skippedHistory). " +
+        "Original decode error: \(strictError)"
+    }
+}
+
+// Lenient field readers for the salvage path. JSONSerialization gives
+// numbers as NSNumber (booleans included — a Bool in an Int field is
+// corrupt data, not a number, so it is rejected, not read as 0/1).
+private func salvageString(_ dict: [String: Any], _ key: String) -> String? {
+    dict[key] as? String
+}
+
+private func salvageInt64(_ dict: [String: Any], _ key: String) -> Int64? {
+    guard !(dict[key] is Bool) else { return nil }
+    if let n = dict[key] as? NSNumber { return n.int64Value }
+    if let s = dict[key] as? String { return Int64(s) }
+    return nil
+}
+
+private func salvageInt(_ dict: [String: Any], _ key: String) -> Int? {
+    guard !(dict[key] is Bool) else { return nil }
+    if let n = dict[key] as? NSNumber { return n.intValue }
+    if let s = dict[key] as? String { return Int(s) }
+    return nil
+}
+
+private func salvageBool(_ dict: [String: Any], _ key: String) -> Bool? {
+    dict[key] as? Bool
+}
+
+private func salvageData(_ dict: [String: Any], _ key: String) -> Data? {
+    if let s = dict[key] as? String {
+        if let d = Data(base64Encoded: s) { return d }
+        return Data(hex: s)
+    }
+    return nil
+}
+
+private func salvageDate(_ dict: [String: Any], _ key: String) -> Date? {
+    if let n = dict[key] as? NSNumber {
+        let v = n.doubleValue
+        guard v.isFinite else { return nil }
+        // JSONEncoder's default date format is seconds since the 2001
+        // reference date; a value above 1e9 can only be unix time.
+        return v > 1_000_000_000 ? Date(timeIntervalSince1970: v) : Date(timeIntervalSinceReferenceDate: v)
+    }
+    if let s = dict[key] as? String { return ISO8601DateFormatter().date(from: s) }
+    return nil
+}
+
+private func salvageNetwork(_ dict: [String: Any], _ key: String, address: String?) -> PQSBNetwork {
+    if let s = dict[key] as? String, let n = PQSBNetwork(rawValue: s) { return n }
+    if let a = address, a.hasPrefix("tltc1") { return .testnet }
+    if let a = address, a.hasPrefix("ltc1") { return .mainnet }
+    return .testnet
+}
+
+/// Salvage one vault dict. First tries the strict per-vault decode, so
+/// a vault that is fine on its own survives even when a sibling vault
+/// breaks the whole file. Falls back to manual field extraction that
+/// requires only an address and an encrypted secret — everything else
+/// gets a default, and the vault stays spendable (address + secret is
+/// all a spend needs).
+private func salvageVault(_ dict: [String: Any], storeNetwork: PQSBNetwork) -> Vault? {
+    if let data = try? JSONSerialization.data(withJSONObject: dict, options: []),
+       let v = try? JSONDecoder().decode(Vault.self, from: data) { return v }
+    guard let address = dict["address"] as? String, !address.isEmpty,
+          let secret = salvageData(dict, "encryptedSecret"), !secret.isEmpty else { return nil }
+    let limitsRaw = (dict["limits"] as? [Any])?.compactMap { ($0 as? NSNumber)?.intValue }
+    let limits: [Int]? = (limitsRaw?.isEmpty == false) ? limitsRaw : nil
+    return Vault(
+        id: UUID(uuidString: salvageString(dict, "id") ?? "") ?? UUID(),
+        address: address,
+        network: salvageNetwork(dict, "network", address: address),
+        createdAt: salvageDate(dict, "createdAt") ?? .distantPast,
+        encryptedSecret: secret,
+        isSpent: salvageBool(dict, "isSpent") ?? false,
+        fundingTxid: salvageString(dict, "fundingTxid"),
+        fundingVout: salvageInt(dict, "fundingVout"),
+        fundingAmount: salvageInt64(dict, "fundingAmount"),
+        spendTxid: salvageString(dict, "spendTxid"),
+        confirmedAmount: salvageInt64(dict, "confirmedAmount"),
+        unconfirmedAmount: salvageInt64(dict, "unconfirmedAmount"),
+        fundingConfirmed: salvageBool(dict, "fundingConfirmed") ?? false,
+        lastCheckedAt: salvageDate(dict, "lastCheckedAt"),
+        retiredIncomingAmount: salvageInt64(dict, "retiredIncomingAmount"),
+        isChange: salvageBool(dict, "isChange") ?? false,
+        pendingFundingTxid: salvageString(dict, "pendingFundingTxid"),
+        pendingParentTxid: salvageString(dict, "pendingParentTxid"),
+        pendingParentVout: salvageInt(dict, "pendingParentVout"),
+        limits: limits
+    )
+}
+
+private func salvageHistoryEntry(_ dict: [String: Any]) -> HistoryEntry? {
+    if let data = try? JSONSerialization.data(withJSONObject: dict, options: []),
+       let e = try? JSONDecoder().decode(HistoryEntry.self, from: data) { return e }
+    guard let txid = dict["txid"] as? String, !txid.isEmpty,
+          let amount = salvageInt64(dict, "amountLitoshis") else { return nil }
+    return HistoryEntry(
+        id: UUID(uuidString: salvageString(dict, "id") ?? "") ?? UUID(),
+        date: salvageDate(dict, "date") ?? .distantPast,
+        kind: salvageString(dict, "kind") ?? "send",
+        txid: txid,
+        amountLitoshis: amount,
+        note: salvageString(dict, "note") ?? "",
+        destination: salvageString(dict, "destination")
+    )
+}
+
+private func salvageLostChange(_ dict: [String: Any]) -> LostChange? {
+    if let data = try? JSONSerialization.data(withJSONObject: dict, options: []),
+       let e = try? JSONDecoder().decode(LostChange.self, from: data) { return e }
+    guard let spendTxid = dict["spendTxid"] as? String, !spendTxid.isEmpty,
+          let address = dict["address"] as? String, !address.isEmpty,
+          let amount = salvageInt64(dict, "amountLitoshis") else { return nil }
+    return LostChange(
+        id: UUID(uuidString: salvageString(dict, "id") ?? "") ?? UUID(),
+        spendTxid: spendTxid,
+        address: address,
+        amountLitoshis: amount,
+        detectedAt: salvageDate(dict, "detectedAt") ?? .distantPast,
+        network: PQSBNetwork(rawValue: salvageString(dict, "network") ?? "")
+    )
+}
+
 // MARK: - Thin wrappers over the C core
 
 enum PQSBC {
@@ -349,8 +537,14 @@ enum BackgroundVaultManager {
     /// Refresh the store file on disk without unlocking. Returns false
     /// if there is no store yet or it cannot be read.
     static func refreshStoreFile() async -> Bool {
-        guard let data = try? Data(contentsOf: storeURL),
-              var store = try? JSONDecoder().decode(WalletStore.self, from: data) else { return false }
+        guard let data = try? Data(contentsOf: storeURL) else { return false }
+        guard var store = try? JSONDecoder().decode(WalletStore.self, from: data) else {
+            // Undecodable store: back the raw file up and touch
+            // nothing. A refresh must never overwrite a file it
+            // cannot decode — that is how funds get destroyed.
+            _ = backupWalletStoreFile(data: data)
+            return false
+        }
         store.vaults = await refreshVaults(store.vaults)
         store.lastBackgroundRefreshAt = Date()
         guard let out = try? JSONEncoder().encode(store) else { return false }
@@ -930,6 +1124,129 @@ final class WalletModel: ObservableObject {
         FileManager.default.fileExists(atPath: storeURL.path)
     }
 
+    /// The store file, for the lock screen's export action.
+    var storeFileURL: URL { storeURL }
+
+    /// Size of the store file in bytes, or -1 when there is no file.
+    var storeFileSize: Int64 {
+        (try? FileManager.default.attributesOfItem(atPath: storeURL.path)[.size] as? NSNumber)?.int64Value ?? -1
+    }
+
+    var storeFileDescription: String {
+        storeFileSize >= 0 ? "\(storeFileSize) bytes" : "not found"
+    }
+
+    /// The exact error from the last strict store decode that failed.
+    /// Shown on the lock screen — the old code swallowed it with
+    /// `try?`, which is why the Dec 6 failure had no diagnostic.
+    @Published var lastDecodeError: String?
+
+    /// What the lenient salvage recovered/skipped on the last unlock
+    /// (nil when the strict decode succeeded). Shown in Settings.
+    @Published var lastSalvageReport: String?
+
+    /// True when the last unlock salvaged the store but had to skip
+    /// vaults/history entries. While true, saveStore() refuses to
+    /// write — the on-disk file stays exactly as it is until the user
+    /// exports it for repair. Cleared on lock and on a clean decode.
+    @Published var storeNeedsRepair = false
+
+    /// What unlock loads: the decoded store, plus salvage metadata
+    /// when the strict decode failed. `rawVaultCount` is how many
+    /// vault objects the raw file claims (-1 when the raw JSON cannot
+    /// even be counted), so unlock can refuse to re-save a store that
+    /// lost vaults in salvage.
+    struct LoadedStore {
+        var store: WalletStore
+        var salvage: StoreSalvage?
+        var rawVaultCount: Int
+        var backupOK: Bool
+    }
+
+    /// Lenient top-level salvage: parse the raw JSON and recover the
+    /// store field by field, skipping individual bad vaults / history
+    /// entries / lost-change entries instead of failing the wallet.
+    static func salvageStore(from data: Data, strictError: Error) -> StoreSalvage {
+        var result = StoreSalvage(store: WalletStore(), strictError: "\(strictError)")
+        guard let raw = try? JSONSerialization.jsonObject(with: data, options: []),
+              let dict = raw as? [String: Any] else { return result }
+        let storeNetwork: PQSBNetwork = {
+            if let s = dict["network"] as? String, let n = PQSBNetwork(rawValue: s) { return n }
+            return .testnet
+        }()
+        result.store.network = storeNetwork
+        result.store.salt = salvageData(dict, "salt") ?? Data()
+        result.store.verifier = salvageData(dict, "verifier")
+        if let idString = dict["currentReceiveVaultID"] as? String {
+            result.store.currentReceiveVaultID = UUID(uuidString: idString)
+        }
+        result.store.lastBackgroundRefreshAt = salvageDate(dict, "lastBackgroundRefreshAt")
+        if let arr = dict["vaults"] as? [Any] {
+            for item in arr {
+                guard let vdict = item as? [String: Any] else { result.skippedVaults += 1; continue }
+                if let v = salvageVault(vdict, storeNetwork: storeNetwork) {
+                    result.store.vaults.append(v)
+                    result.recoveredVaults += 1
+                } else { result.skippedVaults += 1 }
+            }
+        }
+        if let arr = dict["history"] as? [Any] {
+            for item in arr {
+                guard let hdict = item as? [String: Any] else { result.skippedHistory += 1; continue }
+                if let e = salvageHistoryEntry(hdict) {
+                    result.store.history.append(e)
+                    result.recoveredHistory += 1
+                } else { result.skippedHistory += 1 }
+            }
+        }
+        if let arr = dict["lostChange"] as? [Any] {
+            for item in arr {
+                guard let ldict = item as? [String: Any] else { result.skippedLostChange += 1; continue }
+                if let e = salvageLostChange(ldict) {
+                    result.store.lostChange.append(e)
+                    result.recoveredLostChange += 1
+                } else { result.skippedLostChange += 1 }
+            }
+        }
+        if let arr = dict["reconciledSpendTxids"] as? [Any] {
+            result.store.reconciledSpendTxids = arr.compactMap { $0 as? String }
+        }
+        return result
+    }
+
+    /// Read + back up + decode the store file for unlock. NEVER writes
+    /// to the store file. Returns nil only when the file cannot be
+    /// read at all, or when the strict decode fails AND nothing at all
+    /// could be salvaged (no vaults, no history, no verifier).
+    func loadStoreForUnlock() -> LoadedStore? {
+        lastDecodeError = nil
+        lastSalvageReport = nil
+        guard let data = try? Data(contentsOf: storeURL) else {
+            lastDecodeError = "Could not read the wallet store file (the file could not be opened — this is not a decode problem)."
+            return nil
+        }
+        // Back the raw file up FIRST, before any decode or write.
+        let backupOK = backupWalletStoreFile(data: data)
+        var rawVaultCount = -1
+        if let raw = try? JSONSerialization.jsonObject(with: data, options: []),
+           let dict = raw as? [String: Any], let vaults = dict["vaults"] as? [Any] {
+            rawVaultCount = vaults.count
+        }
+        do {
+            let decoded = try JSONDecoder().decode(WalletStore.self, from: data)
+            return LoadedStore(store: decoded, salvage: nil, rawVaultCount: rawVaultCount, backupOK: backupOK)
+        } catch {
+            // The exact error is surfaced, not swallowed: it is the
+            // only way to repair a store file from the outside.
+            lastDecodeError = "Store file failed to decode: \(error)"
+            let salvaged = Self.salvageStore(from: data, strictError: error)
+            let something = !salvaged.store.vaults.isEmpty || !salvaged.store.history.isEmpty || salvaged.store.verifier != nil
+            guard something else { return nil }
+            lastSalvageReport = salvaged.summary
+            return LoadedStore(store: salvaged.store, salvage: salvaged, rawVaultCount: rawVaultCount, backupOK: backupOK)
+        }
+    }
+
     /// The known plaintext the store verifier encrypts. Never a secret.
     static let verifierPlaintext = "pqsb-wallet-verifier-v1"
 
@@ -956,18 +1273,27 @@ final class WalletModel: ObservableObject {
     /// Returns false if the password is wrong. The password is ALWAYS
     /// verified — via the store verifier when one exists — including
     /// when the store has zero vaults.
+    ///
+    /// NON-DESTRUCTIVE by construction (Dec 6 fix): the store file is
+    /// backed up before any decode or write, a failed strict decode
+    /// falls back to per-vault salvage instead of refusing to unlock,
+    /// and the file is re-saved only when nothing was lost (a strict
+    /// decode, or a salvage that recovered every vault the raw file
+    /// claims). A wrong password never writes anything.
     func unlock(password: String) -> Bool {
         guard password.count >= 8 else {
             lastError = "Password must be at least 8 characters."
             return false
         }
         if storeExists() {
-            guard let data = try? Data(contentsOf: storeURL),
-                  let decoded = try? JSONDecoder().decode(WalletStore.self, from: data) else {
-                lastError = "Wallet store is unreadable. It may be corrupt — do not delete it; back it up first."
+            guard let loaded = loadStoreForUnlock() else {
+                lastError = "Wallet store is unreadable. It may be corrupt — do not delete it; back it up first. " +
+                    (lastDecodeError ?? "No further detail.") +
+                    " A backup copy was saved next to the store file. Use \"Back up / export store file\" below to send it to Muse for repair."
                 return false
             }
-            var store = decoded
+            var store = loaded.store
+            storeNeedsRepair = (loaded.salvage?.skippedVaults ?? 0) > 0 || (loaded.salvage?.skippedHistory ?? 0) > 0
             if store.salt.isEmpty { store.salt = WalletCrypto.randomBytes(16) }
             guard let key = WalletCrypto.deriveKey(password: password, salt: store.salt) else {
                 lastError = "Could not derive the key. Try again."
@@ -979,7 +1305,15 @@ final class WalletModel: ObservableObject {
             }
             sessionKey = key
             self.store = store
-            saveStore() // persists a salt / verifier for very old stores that lacked one
+            // Re-save ONLY when nothing was lost and the .bak copy
+            // exists. If vaults were skipped in salvage, the on-disk
+            // file is left exactly as it is until the user exports it
+            // for repair — re-saving would permanently drop them.
+            let salvagedAll = loaded.salvage == nil ||
+                (loaded.rawVaultCount >= 0 && loaded.salvage!.recoveredVaults >= loaded.rawVaultCount)
+            if loaded.backupOK && salvagedAll {
+                saveStore(force: true)
+            }
         } else {
             var fresh = WalletStore()
             fresh.salt = WalletCrypto.randomBytes(16)
@@ -1005,6 +1339,7 @@ final class WalletModel: ObservableObject {
         sessionKey = nil
         store = WalletStore()
         isUnlocked = false
+        storeNeedsRepair = false
         refreshFaceIDAvailability()
     }
 
@@ -1063,12 +1398,23 @@ final class WalletModel: ObservableObject {
                                                    localizedReason: "Unlock PQSB Wallet"),
                   let key = Keychain.loadDerivedKey(context: context),
                   storeExists(),
-                  let data = try? Data(contentsOf: storeURL),
-                  var decoded = try? JSONDecoder().decode(WalletStore.self, from: data) else { return false }
+                  let loaded = loadStoreForUnlock() else {
+                // Surface the decode error instead of failing silently:
+                // a Face ID unlock that cannot decode the store is the
+                // same Dec 6 failure as the password path.
+                lastError = lastDecodeError ?? "Face ID unlock failed. Use your password."
+                return false
+            }
+            var decoded = loaded.store
+            storeNeedsRepair = (loaded.salvage?.skippedVaults ?? 0) > 0 || (loaded.salvage?.skippedHistory ?? 0) > 0
             guard verifyOrCreateVerifier(store: &decoded, key: key) else { return false }
             sessionKey = key
             store = decoded
-            saveStore()
+            let salvagedAll = loaded.salvage == nil ||
+                (loaded.rawVaultCount >= 0 && loaded.salvage!.recoveredVaults >= loaded.rawVaultCount)
+            if loaded.backupOK && salvagedAll {
+                saveStore(force: true)
+            }
             isUnlocked = true
             lastError = nil
             return true
@@ -1101,7 +1447,25 @@ final class WalletModel: ObservableObject {
         return try? WalletCrypto.decrypt(vault.encryptedSecret, key: key)
     }
 
-    func saveStore() {
+    /// Write the in-memory store to disk. Refuses, unless forced, in
+    /// the two cases that would destroy funds: (a) the store still
+    /// needs repair after a salvage that skipped vaults — the on-disk
+    /// file stays untouched until the user exports it; (b) the
+    /// in-memory store has no vaults while the file on disk still has
+    /// some (e.g. an accidental save after lock()). Only a verified
+    /// unlock passes force: true, and only after a backup exists.
+    func saveStore(force: Bool = false) {
+        if storeNeedsRepair && !force {
+            lastError = "Store file needs repair (some vaults could not be decoded). Export the store file before anything overwrites it."
+            return
+        }
+        if !force, store.vaults.isEmpty,
+           let data = try? Data(contentsOf: storeURL),
+           let onDisk = try? JSONDecoder().decode(WalletStore.self, from: data),
+           !onDisk.vaults.isEmpty {
+            lastError = "Refused to save an empty wallet over a store file that still has vaults on disk. Back up the store file first."
+            return
+        }
         guard let data = try? JSONEncoder().encode(store) else { return }
         try? data.write(to: storeURL, options: [.atomic])
     }

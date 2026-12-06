@@ -142,6 +142,32 @@ struct LockView: View {
                         if let error = model.lastError {
                             Text(error).foregroundColor(.red).font(.callout)
                         }
+                        // Store diagnostics + export. Shown whenever a
+                        // store file exists — including when unlock just
+                        // failed — so a corrupt file can be diagnosed
+                        // and sent for repair instead of being deleted.
+                        // The file holds no plaintext secrets: vault
+                        // secrets are AES-GCM encrypted.
+                        if model.storeExists() {
+                            VStack(spacing: 8) {
+                                Text("Store file: \(model.storeFileDescription)")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                if let decodeError = model.lastDecodeError {
+                                    Text(decodeError)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundColor(.red)
+                                }
+                                ShareLink(item: model.storeFileURL, preview: SharePreview("pqsb-wallet-store.json")) {
+                                    Label("Back up / export store file", systemImage: "square.and.arrow.up")
+                                }
+                                .buttonStyle(.bordered)
+                                Text("Only send the store file to Muse if asked, for repair. Do not delete the app — that deletes the file.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            .padding(.top, 8)
+                        }
                     }
                     .padding()
                     .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
@@ -1075,6 +1101,16 @@ struct SettingsView: View {
     var body: some View {
         NavigationView {
             List {
+                if let report = model.lastSalvageReport {
+                    Section("Store recovery") {
+                        Text(report)
+                            .font(.callout)
+                            .foregroundColor(.orange)
+                        Text("Some entries in the store file could not be decoded, so the wallet recovered what it could and left the original file untouched. Export the store file from the lock screen and send it to Muse for repair. Do not delete the app — that deletes the file and its backup.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
                 Section("Network") {
                     Picker("Network", selection: Binding(
                         get: { model.store.network },

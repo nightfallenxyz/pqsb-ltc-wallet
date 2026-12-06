@@ -52,6 +52,26 @@ Two bugs fixed in this build:
   refreshed only when the lock screen appears, and the Keychain
   query itself never prompts.
 
+## Unlock failure fix — "Wallet store is unreadable" (2026-12-06)
+
+After installing the build above, the lock screen refused to unlock at
+all: "Wallet store is unreadable. It may be corrupt — do not delete it;
+back it up first." The schema audit found this was NOT a schema
+mismatch: every field the previous fix added is optional or defaulted,
+no required field was added, no type changed, and Swift's synthesized
+Codable ignores unknown keys — so a store written by any earlier build
+decodes under the current structs (proven in
+ios/tests/test_store_decode_recovery.py). The file itself must have been
+corrupt / truncated / unreadable, and the old code swallowed the exact
+error with `try?`, so there was nothing to diagnose. The fix does not
+depend on the cause: unlock now backs the raw store file up first
+(`pqsb-wallet-store.json.bak` + a timestamped copy), decodes strictly,
+then salvages vault-by-vault (a bad vault is skipped, the rest unlock),
+surfaces the exact decode error on the lock screen, and offers a
+one-tap "Back up / export store file" action. Nothing ever overwrites
+a store file it could not decode: if vaults were skipped in salvage,
+the file is left exactly as it is until it is exported for repair.
+
 ## Clean main-wallet redesign + multi-vault sends (2026-12-06)
 
 The app is now a normal, mainable Litecoin wallet first, with the
